@@ -26,7 +26,7 @@ from vllm.logger import init_logger
 from vllm.utils.mem_utils import DeviceMemoryProfiler, GiB_bytes, format_gib
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
-from vllm_omni.config.stage_config import resolve_diffusion_stage_role
+from vllm_omni.config.stage_config import DiffusionStageOperator, resolve_diffusion_stage_role
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.attention.schedule import (
     AttentionSchedule,
@@ -1208,6 +1208,14 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             output.completed_event_ids = list(meta.completed_event_ids)
             output.coalesced_event_ids = list(meta.coalesced_event_ids)
 
+    def _run_stage_operator(self, payload: Any, operator: DiffusionStageOperator, **kwargs: Any) -> Any:
+        pipeline = self.pipeline
+        assert pipeline is not None, "Model not loaded. Call load_model() first."
+        run_stage = getattr(pipeline, "run_stage", None)
+        if callable(run_stage) and getattr(pipeline, "supports_stage_operator_dispatch", False):
+            return run_stage(payload, operator=operator, **kwargs)
+        return getattr(pipeline, operator.primitive_name)(payload, **kwargs)
+
     def execute_model(
         self,
         req: OmniDiffusionRequest,
@@ -1493,7 +1501,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             raise ValueError("playback feedback requires an interactive chunked pipeline")
                         self._initialize_generator(state.sampling)
                         with track_prompt_embed_cache_stats(state.prompt_embed_cache_stats):
-                            pipeline.prepare_encode(state)
+                            self._run_stage_operator(state, DiffusionStageOperator.PREPARE_ENCODE)
                 except Exception as exc:
                     per_req_exc = exc
                 # Pipelines that do rank-0-only work (e.g. MiniMax H3
@@ -1877,7 +1885,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             raise ValueError("denoise_step must return a result for every active request")
                         noise_pred = None
                     else:
-                        noise_pred = pipeline.denoise_step(input_batch, states=states)
+                        noise_pred = self._run_stage_operator(
+                            input_batch, DiffusionStageOperator.DENOISE_STEP, states=states
+                        )
                 if len(states) > 1 and step_cache_stats is not None and any(step_cache_stats.values()):
                     for state in states:
                         state.prompt_embed_cache_stats = None
@@ -1922,7 +1932,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                         member_outputs[req.request_id] if member_outputs is not None else None
                                     )
                                 with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
-                                    pipeline.step_scheduler(req, req_noise_pred)
+                                    self._run_stage_operator(req, DiffusionStageOperator.STEP_SCHEDULER, noise_pred=req_noise_pred)
                             req.num_completed_steps += 1
                             if self.od_config.streaming_output:
                                 should_decode = req.chunk_denoise_completed or req.request_denoise_completed
@@ -1938,7 +1948,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                     )
                                 clear_pipeline_stage_durations(pipeline)
                                 with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
-                                    result = pipeline.post_decode(req)
+                                    result = self._run_stage_operator(req, DiffusionStageOperator.POST_DECODE)
                                 if result is not None:
                                     result = self._prepare_output_for_transport(result, req.sampling)
                                     self._attach_stepwise_metadata(
