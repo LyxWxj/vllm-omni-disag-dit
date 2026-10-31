@@ -14,13 +14,12 @@ from typing import (
     runtime_checkable,
 )
 
-from vllm_omni.config.stage_config import DiffusionStage, DiffusionStageRole, resolve_diffusion_stage_role
-
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import torch
 
+    from vllm_omni.config.stage_config import DiffusionStageRole
     from vllm_omni.diffusion.cache.cachedit import CacheDiTBackend
     from vllm_omni.diffusion.data import DiffusionOutput
     from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
@@ -227,17 +226,21 @@ _COMPONENT_MODULE_ATTRIBUTES: dict[str, str] = {
     "vae": "_vae_modules",
 }
 
-_STAGE_COMPONENT_ATTRIBUTES: dict[DiffusionStage, str] = {
-    DiffusionStage.ENCODE: "_encoder_modules",
-    DiffusionStage.DENOISE: "_dit_modules",
-    DiffusionStage.DECODE: "_vae_modules",
+_STAGE_COMPONENT_ATTRIBUTES: dict[str, str] = {
+    "encode": "_encoder_modules",
+    "denoise": "_dit_modules",
+    "decode": "_vae_modules",
 }
 
 
 def stage_component_attributes(role: DiffusionStageRole | str) -> frozenset[str]:
     """Return ``SupportsComponentDiscovery`` attributes required by a role."""
+    # Input types import this module through attention schedules while the
+    # stage configuration's scheduler dependencies still need those types.
+    from vllm_omni.config.stage_config import resolve_diffusion_stage_role
+
     resolved_role = resolve_diffusion_stage_role(role)
-    return frozenset(_STAGE_COMPONENT_ATTRIBUTES[stage] for stage in resolved_role.stages)
+    return frozenset(_STAGE_COMPONENT_ATTRIBUTES[stage.value] for stage in resolved_role.stages)
 
 
 def stage_component_groups(role: DiffusionStageRole | str) -> frozenset[str]:
