@@ -32,12 +32,12 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
     od_config: OmniDiffusionConfig
     device: torch.device
 
+    _STAGE_PAYLOAD_HANDLE_KEY = "_stage_payload_transfer"
+
     @property
     def _target_device(self) -> torch.device | None:
         """Device for received stage payloads; the host runner overrides this."""
         return None
-
-    _STAGE_PAYLOAD_HANDLE_KEY = "_stage_payload_transfer"
 
     def _stage_payload_broadcast_groups(self) -> tuple[Any, ...]:
         from vllm_omni.diffusion.distributed.parallel_state import get_fs_group, get_hsdp_replicate_group
