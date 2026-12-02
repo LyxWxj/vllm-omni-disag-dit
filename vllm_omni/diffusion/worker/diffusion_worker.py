@@ -44,13 +44,10 @@ from vllm_omni.diffusion.data import (
     AsyncDiffusionOutput,
     AsyncOutputKind,
     DiffusionOutput,
-    ExecuteStep,
     OmniACK,
     OmniDiffusionConfig,
     OmniSleepTask,
     OmniWakeTask,
-    StepEvent,
-    StepEventKind,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.kv_connector import (
@@ -75,6 +72,9 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.ipc import (
     DIFFUSION_RPC_RESULT_ENVELOPE,
+    _ExecuteStep,
+    _StepEvent,
+    _StepEventKind,
     pack_diffusion_output_shm,
     payload_carries_typed_media,
 )
@@ -138,12 +138,14 @@ class _AsyncOutputJob:
     chunk_index: int | None = None
 
 
-def _coerce_async_output_job(item: Any) -> _AsyncOutputJob:
-    """Accept the historical ``(output, async_output_id, gpu_event)`` tuple."""
-    if isinstance(item, _AsyncOutputJob):
-        return item
-    output, async_output_id, gpu_event = item
-    return _AsyncOutputJob(output=output, async_output_id=async_output_id, gpu_event=gpu_event)
+@dataclass(slots=True)
+class _AsyncStepResult:
+    """Last-stage reply whose device dependency was recorded by the RPC thread."""
+
+    output: BaseRunnerOutput
+    batch_id: str
+    gpu_event: torch.Event | None
+    wait_only: bool = False
 
 
 def _cleanup_after_execution_error(exc: Exception) -> None:
@@ -1869,11 +1871,37 @@ class CustomPipelineWorkerExtension:
         worker.init_lora_manager()
 
 
-@dataclass
-class _PendingStepEvent:
-    """Device event that gates a non-terminal Step-PP result reply without SHM packing."""
+def _is_stage_leader() -> bool:
+    """Check if this worker is the leader of its PP stage (tp=sp=cfg=dp=0)."""
+    from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
 
-    event: Any
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        get_classifier_free_guidance_rank,
+        get_data_parallel_rank,
+        get_sequence_parallel_rank,
+    )
+
+    return (
+        get_sequence_parallel_rank() == 0
+        and get_classifier_free_guidance_rank() == 0
+        and get_tensor_model_parallel_rank() == 0
+        and get_data_parallel_rank() == 0
+    )
+
+
+def _record_nonblocking_step_event() -> torch.Event | None:
+    """Record a non-blocking device event on the current stream.
+
+    Unlike ``current_omni_platform.record_device_event()``, this never
+    synchronizes the current stream on the worker thread (for example,
+    NPU's D2H helper synchronizes before recording for HCCL writes).
+    """
+    if not torch.accelerator.is_available():
+        return None
+
+    event = torch.Event()
+    event.record()
+    return event
 
 
 class WorkerProc:
@@ -1914,7 +1942,7 @@ class WorkerProc:
         self.worker = self._create_worker(gpu_id, od_config, worker_extension_cls, custom_pipeline_args)
         self._running = True
 
-        self._async_output_queue: queue.Queue | None = None
+        self._async_output_queue: queue.Queue[_AsyncOutputJob | _AsyncStepResult | None] | None = None
         self._async_output_thread: threading.Thread | None = None
         self._async_output_done = threading.Condition()
         self._async_output_pending = 0
@@ -1965,6 +1993,14 @@ class WorkerProc:
             assert self.result_mq is not None, "Result queue not initialized"
             self.result_mq.enqueue(msg)
 
+    def _enqueue_output_job(self, job: _AsyncOutputJob | _AsyncStepResult) -> None:
+        assert self._async_output_queue is not None, "Async output queue not initialized"
+        with self._async_output_done:
+            self._async_output_pending += 1
+            if isinstance(job, _AsyncOutputJob) and job.kind == AsyncOutputKind.CHUNK_READY:
+                self._chunk_output_pending = getattr(self, "_chunk_output_pending", 0) + 1
+        self._async_output_queue.put(job)
+
     def _return_result(self, output: Any, rpc_id: str | None = None) -> None:
         """Reply to client, only on rank 0."""
         if self.result_mq is None:
@@ -1979,10 +2015,7 @@ class WorkerProc:
         if not self.od_config.step_execution and isinstance(output, (DiffusionOutput, BatchRunnerOutput)):
             async_output_id = WorkerProc._generate_async_output_id()
             gpu_event = current_omni_platform.record_device_event()
-            with self._async_output_done:
-                self._async_output_pending += 1
-            assert self._async_output_queue is not None, "Async output queue not initialized"
-            self._async_output_queue.put((output, async_output_id, gpu_event))
+            self._enqueue_output_job(_AsyncOutputJob(output, async_output_id, gpu_event))
             msg = AsyncDiffusionOutput(
                 kind=AsyncOutputKind.COMPUTE_DONE,
                 rpc_id=rpc_id,
@@ -2028,59 +2061,37 @@ class WorkerProc:
             transport_options["enable_registered_shm"] = True
         output_queue = self._async_output_queue
         assert output_queue is not None, "Async output queue not initialized"
-        while True:
-            item = output_queue.get()
-            if item is None:
-                break
-            job = _coerce_async_output_job(item)
-            dependency = job.gpu_event
+        while (job := output_queue.get()) is not None:
             try:
-                if isinstance(dependency, _PendingStepEvent):
-                    if dependency.event is not None:
-                        dependency.event.synchronize()
-                    self._enqueue_result(job.output)
-                    continue
-                # Cross-stream ordering: wait for default stream to finish
-                # writing the output tensors before the side stream reads.
-                if dependency is not None:
-                    d2h_stream.wait_event(dependency)
-                payload = job.output.result if isinstance(job.output, StepEvent) else job.output
-                pack_diffusion_output_shm(payload, d2h_stream=d2h_stream, **transport_options)
-                d2h_stream.synchronize()
-                if (
-                    not isinstance(job.output, StepEvent)
-                    and job.output is not None
-                    and hasattr(job.output, "async_output_id")
-                    and getattr(job.output, "async_output_id", None) is None
-                ):
-                    job.output.async_output_id = job.async_output_id
-
-                if isinstance(job.output, StepEvent):
-                    self._enqueue_result(job.output)
+                if isinstance(job, _AsyncStepResult) and job.wait_only:
+                    assert job.gpu_event is not None
+                    job.gpu_event.synchronize()
                 else:
+                    # The side stream can read the output only after the forward writes it.
+                    if job.gpu_event is not None:
+                        d2h_stream.wait_event(job.gpu_event)
+                    pack_diffusion_output_shm(job.output, d2h_stream=d2h_stream, **transport_options)
+                    d2h_stream.synchronize()
+
+                if isinstance(job, _AsyncStepResult):
+                    self._enqueue_result(_StepEvent(job.batch_id, _StepEventKind.STEP_RESULT, result=job.output))
+                else:
+                    if hasattr(job.output, "async_output_id") and job.output.async_output_id is None:
+                        job.output.async_output_id = job.async_output_id
                     self._enqueue_result(self._async_output_message(job))
             except Exception as exc:
-                logger.exception("Async output or step completion failed for id '%s'", job.async_output_id)
-                if isinstance(job.output, StepEvent):
+                if isinstance(job, _AsyncStepResult):
+                    logger.exception("Background step result failed: %s", job.batch_id)
                     self._enqueue_result(
-                        StepEvent(
-                            job.output.batch_id, StepEventKind.FAILED, error=f"Background step result failed: {exc}"
-                        )
+                        _StepEvent(job.batch_id, _StepEventKind.FAILED, error=f"Background step result failed: {exc}")
                     )
                 else:
-                    self._enqueue_result(
-                        self._async_output_message(
-                            job,
-                            output=None,
-                            error="Background D2H/SHM packing failed",
-                        )
-                    )
+                    logger.exception("Async output failed for id '%s'", job.async_output_id)
+                    self._enqueue_result(self._async_output_message(job, error="Background D2H/SHM packing failed"))
             finally:
                 with self._async_output_done:
-                    # Clamped: only items enqueued by _return_result, emit_chunk,
-                    # and deferred Step-PP results are counted.
                     self._async_output_pending = max(0, self._async_output_pending - 1)
-                    if job.kind == AsyncOutputKind.CHUNK_READY:
+                    if isinstance(job, _AsyncOutputJob) and job.kind == AsyncOutputKind.CHUNK_READY:
                         self._chunk_output_pending = max(0, getattr(self, "_chunk_output_pending", 0) - 1)
                     self._async_output_done.notify_all()
 
@@ -2088,16 +2099,13 @@ class WorkerProc:
     def _async_output_message(
         job: _AsyncOutputJob,
         *,
-        output: Any | None = None,
         error: str | None = None,
     ) -> AsyncDiffusionOutput:
         """Build the result-queue envelope for one packed async output."""
-        if output is None and error is None:
-            output = job.output
         message = AsyncDiffusionOutput(
             kind=job.kind,
             async_output_id=job.async_output_id,
-            output=output,
+            output=job.output if error is None else None,
             error=error,
         )
         if job.kind == AsyncOutputKind.CHUNK_READY:
@@ -2132,10 +2140,7 @@ class WorkerProc:
             async_output_id = WorkerProc._generate_async_output_id()
             output.async_output_id = async_output_id
             gpu_event = current_omni_platform.record_device_event()
-            with self._async_output_done:
-                self._async_output_pending += 1
-                self._chunk_output_pending = getattr(self, "_chunk_output_pending", 0) + 1
-            self._async_output_queue.put(
+            self._enqueue_output_job(
                 _AsyncOutputJob(
                     output=output,
                     async_output_id=async_output_id,
@@ -2251,39 +2256,7 @@ class WorkerProc:
             logger.warning("RPC rank status gather returned missing entries for ranks: %s", missing_ranks)
         return [s for s in statuses if s is not None]
 
-    def _is_stage_leader(self) -> bool:
-        """Check if this worker is the leader of its PP stage (tp=sp=cfg=dp=0)."""
-        from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
-
-        from vllm_omni.diffusion.distributed.parallel_state import (
-            get_classifier_free_guidance_rank,
-            get_data_parallel_rank,
-            get_sequence_parallel_rank,
-        )
-
-        return (
-            get_sequence_parallel_rank() == 0
-            and get_classifier_free_guidance_rank() == 0
-            and get_tensor_model_parallel_rank() == 0
-            and get_data_parallel_rank() == 0
-        )
-
-    @staticmethod
-    def _record_nonblocking_step_event() -> Any | None:
-        """Record a non-blocking device event on the current stream.
-
-        Unlike ``current_omni_platform.record_device_event()``, this never
-        synchronizes the current stream on the worker thread (for example,
-        NPU's D2H helper synchronizes before recording for HCCL writes).
-        """
-        if not torch.accelerator.is_available():
-            return None
-
-        event = torch.Event()
-        event.record()
-        return event
-
-    def _execute_step_batch(self, command: ExecuteStep) -> None:
+    def _execute_step_batch(self, command: _ExecuteStep) -> None:
         """Execute locally and publish the events owned by this PP stage."""
         from vllm_omni.diffusion.distributed.parallel_state import (
             get_pipeline_parallel_rank,
@@ -2292,52 +2265,42 @@ class WorkerProc:
 
         try:
             result = self.worker.execute_method("execute_stepwise", command.scheduler_output)
-            if self.result_mq is None or not self._is_stage_leader():
+            if self.result_mq is None or not _is_stage_leader():
                 return
             pp_rank = get_pipeline_parallel_rank()
             if pp_rank == 0:
-                self._enqueue_result(StepEvent(command.batch_id, StepEventKind.ENTRY_READY))
+                self._enqueue_result(_StepEvent(command.batch_id, _StepEventKind.ENTRY_READY))
 
             if pp_rank == get_pipeline_parallel_world_size() - 1:
-                reply = StepEvent(command.batch_id, StepEventKind.STEP_RESULT, result=result)
-                batch_outputs = result.runner_outputs if isinstance(result, BatchRunnerOutput) else ()
-                is_all_terminal = bool(batch_outputs) and all(item.finished for item in batch_outputs)
-                is_non_terminal_step = bool(batch_outputs) and all(
-                    not item.finished and item.result is None for item in batch_outputs
-                )
-                deferred_job: tuple[StepEvent, str, Any] | None = None
-                if self._async_output_queue is not None and not self.od_config.streaming_output and is_all_terminal:
-                    # Terminal states have been retired by the runner, so their
-                    # output tensors cannot be reused by the next input batch.
-                    # Streaming/mixed batches keep synchronous transport because
-                    # their live states may still own mutable output storage.
-                    deferred_job = (reply, command.batch_id, current_omni_platform.record_device_event())
-                elif self._async_output_queue is not None and is_non_terminal_step:
-                    # Non-terminal steps carry no output tensors to pack, but
-                    # their GPU forward and latent send are asynchronous. Wait
-                    # on a non-blocking device event in the background thread so
-                    # the Engine does not schedule the request's next step
-                    # before this stage completes device execution.
-                    step_event = self._record_nonblocking_step_event()
-                    if step_event is not None:
-                        deferred_job = (reply, command.batch_id, _PendingStepEvent(step_event))
-
-                if deferred_job is not None:
-                    assert self._async_output_queue is not None
-                    with self._async_output_done:
-                        self._async_output_pending += 1
-                    self._async_output_queue.put(deferred_job)
-                else:
-                    if not is_non_terminal_step:
-                        pack_diffusion_output_shm(result)
-                    self._enqueue_result(reply)
+                self._publish_step_result(command.batch_id, result)
 
         except Exception as exc:
             logger.exception("Step-PP batch %s failed on worker %s", command.batch_id, self.gpu_id)
             _cleanup_after_execution_error(exc)
 
             if self.result_mq is not None:
-                self._enqueue_result(StepEvent(command.batch_id, StepEventKind.FAILED, error=str(exc)))
+                self._enqueue_result(_StepEvent(command.batch_id, _StepEventKind.FAILED, error=str(exc)))
+
+    def _publish_step_result(self, batch_id: str, result: BaseRunnerOutput) -> None:
+        batch_outputs = result.runner_outputs if isinstance(result, BatchRunnerOutput) else ()
+        wait_only = bool(batch_outputs) and all(not item.finished and item.result is None for item in batch_outputs)
+        if self._async_output_queue is not None:
+            if wait_only:
+                # Wait for the async forward/latent send, without packing an empty payload.
+                event = _record_nonblocking_step_event()
+                if event is not None:
+                    self._enqueue_output_job(_AsyncStepResult(result, batch_id, event, wait_only=True))
+                    return
+            elif batch_outputs and not self.od_config.streaming_output and all(item.finished for item in batch_outputs):
+                # Retired terminal states no longer own mutable output storage.
+                event = current_omni_platform.record_device_event()
+                self._enqueue_output_job(_AsyncStepResult(result, batch_id, event))
+                return
+
+        # Streaming/mixed batches can still own live output tensors.
+        if not wait_only:
+            pack_diffusion_output_shm(result)
+        self._enqueue_result(_StepEvent(batch_id, _StepEventKind.STEP_RESULT, result=result))
 
     def _execute_rpc(self, rpc_request: dict) -> tuple[object | None, bool]:
         """Execute an RPC request and indicate whether to reply."""
@@ -2466,7 +2429,7 @@ class WorkerProc:
                     continue
             if msg is None:
                 continue
-            if isinstance(msg, ExecuteStep):
+            if isinstance(msg, _ExecuteStep):
                 self._execute_step_batch(msg)
                 continue
 

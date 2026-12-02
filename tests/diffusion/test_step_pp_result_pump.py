@@ -8,10 +8,11 @@ from types import SimpleNamespace
 import pytest
 from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 
-from vllm_omni.diffusion.data import DiffusionParallelConfig, ExecuteStep, StepEvent, StepEventKind
+from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+from vllm_omni.diffusion.ipc import _ExecuteStep, _StepEvent, _StepEventKind
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput
-from vllm_omni.diffusion.worker.utils import BatchRunnerOutput
+from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -62,8 +63,8 @@ def test_step_pp_receives_both_events_then_control_reply(monkeypatch):
     expected = BatchRunnerOutput.from_list([])
 
     def enqueue(message, **kwargs):
-        if isinstance(message, ExecuteStep):
-            writers[0].enqueue(StepEvent(message.batch_id, StepEventKind.ENTRY_READY))
+        if isinstance(message, _ExecuteStep):
+            writers[0].enqueue(_StepEvent(message.batch_id, _StepEventKind.ENTRY_READY))
         elif isinstance(message, dict) and message.get("method") == "synchronize_device":
             writers[0].enqueue(True)
 
@@ -80,12 +81,13 @@ def test_step_pp_receives_both_events_then_control_reply(monkeypatch):
     executor._init_executor()
     pump_threads = executor._result_pump_threads
     try:
-        events: queue.Queue[StepEvent] = queue.Queue()
-        executor.submit_step(ExecuteStep("batch", _scheduled_step()), events.put)
-        assert events.get(timeout=2) == StepEvent("batch", StepEventKind.ENTRY_READY)
+        events: queue.Queue[tuple[str, BaseRunnerOutput | None] | Exception] = queue.Queue()
+        executor.register_step_callbacks(lambda batch_id, result: events.put((batch_id, result)), events.put)
+        executor.submit_step("batch", _scheduled_step())
+        assert events.get(timeout=2) == ("batch", None)
         assert events.empty()
-        writers[2].enqueue(StepEvent("batch", StepEventKind.STEP_RESULT, result=expected))
-        assert events.get(timeout=2) == StepEvent("batch", StepEventKind.STEP_RESULT, result=expected)
+        writers[2].enqueue(_StepEvent("batch", _StepEventKind.STEP_RESULT, result=expected))
+        assert events.get(timeout=2) == ("batch", expected)
         assert executor.collective_rpc("synchronize_device", timeout=2) == [True]
     finally:
         executor.shutdown()
@@ -109,22 +111,27 @@ def test_step_pp_executor_fails_pending_batches(monkeypatch, late_failure):
     )
     executor._init_executor()
     try:
-        events: queue.Queue[StepEvent] = queue.Queue()
+        events: queue.Queue[tuple[str, BaseRunnerOutput | None] | Exception] = queue.Queue()
         fatal = threading.Event()
         executor.register_failure_callback(fatal.set)
-        executor.submit_step(ExecuteStep("pending", _scheduled_step()), events.put)
+        executor.register_step_callbacks(lambda batch_id, result: events.put((batch_id, result)), events.put)
+        executor.submit_step("pending", _scheduled_step())
         if late_failure:
-            executor.submit_step(ExecuteStep("first", _scheduled_step()), events.put)
-            result = StepEvent("first", StepEventKind.STEP_RESULT, result=BatchRunnerOutput.from_list([]))
-            queues[0].queue.put(result)
-            assert events.get(timeout=2) == result
-            queues[1].queue.put(StepEvent("first", StepEventKind.FAILED, error="nonleader failed"))
+            executor.submit_step("first", _scheduled_step())
+            result = BatchRunnerOutput.from_list([])
+            queues[0].queue.put(_StepEvent("first", _StepEventKind.STEP_RESULT, result=result))
+            assert events.get(timeout=2) == ("first", result)
+            queues[1].queue.put(_StepEvent("first", _StepEventKind.FAILED, error="nonleader failed"))
             assert fatal.wait(2)
             reason = "nonleader failed"
+            # A repeated failure and shutdown must not replace or repeat the cause.
+            executor._deliver_step_event(_StepEvent("pending", _StepEventKind.FAILED, error="second failure"))
+            executor.shutdown()
         else:
             executor.shutdown()
             reason = "Executor shut down"
-        assert events.get(timeout=2) == StepEvent("pending", StepEventKind.FAILED, error=reason)
+        error = events.get(timeout=2)
+        assert isinstance(error, RuntimeError) and str(error) == reason
         assert events.empty()
         assert executor.is_dead
     finally:
@@ -136,13 +143,13 @@ def test_execute_step_waits_for_last_stage_reply_in_step_pp(monkeypatch):
     writers = [MessageQueue(n_reader=1, n_local_reader=1, max_chunk_bytes=4096, max_chunks=4) for _ in range(2)]
     handles = [writer.export_handle() for writer in writers]
     expected = BatchRunnerOutput.from_list([])
-    commands: list[ExecuteStep] = []
+    commands: list[_ExecuteStep] = []
     pp0_replied = threading.Event()
 
     def enqueue(message, **kwargs):
-        if isinstance(message, ExecuteStep):
+        if isinstance(message, _ExecuteStep):
             commands.append(message)
-            writers[0].enqueue(StepEvent(message.batch_id, StepEventKind.ENTRY_READY))
+            writers[0].enqueue(_StepEvent(message.batch_id, _StepEventKind.ENTRY_READY))
             pp0_replied.set()
 
     broadcast = SimpleNamespace(export_handle=lambda: None, enqueue=enqueue)
@@ -158,6 +165,8 @@ def test_execute_step_waits_for_last_stage_reply_in_step_pp(monkeypatch):
     executor._init_executor()
     result_box: list[object] = []
     error_box: list[BaseException] = []
+    progress: queue.Queue[tuple[str, BaseRunnerOutput | None]] = queue.Queue()
+    executor.register_step_callbacks(lambda batch_id, result: progress.put((batch_id, result)), lambda _: None)
 
     def run_execute_step():
         try:
@@ -173,18 +182,23 @@ def test_execute_step_waits_for_last_stage_reply_in_step_pp(monkeypatch):
         # PP0 replied, but execute_step must keep waiting for the last stage.
         assert worker.is_alive()
 
-        writers[1].enqueue(StepEvent(commands[-1].batch_id, StepEventKind.STEP_RESULT, result=expected))
+        writers[1].enqueue(_StepEvent(commands[-1].batch_id, _StepEventKind.STEP_RESULT, result=expected))
         worker.join(timeout=2)
         assert not worker.is_alive()
         assert not error_box
         assert result_box == [expected]
+
+        # A trailing warmup reply must not reach the Engine, even after the waiter was cleared.
+        writers[0].enqueue(_StepEvent(commands[-1].batch_id, _StepEventKind.ENTRY_READY))
+        writers[0].enqueue(_StepEvent("engine-step-1", _StepEventKind.ENTRY_READY))
+        assert progress.get(timeout=2) == ("engine-step-1", None)
 
         # Last-stage error must propagate out of execute_step.
         pp0_replied.clear()
         error_worker = threading.Thread(target=run_execute_step, daemon=True)
         error_worker.start()
         assert pp0_replied.wait(2)
-        writers[1].enqueue(StepEvent(commands[-1].batch_id, StepEventKind.FAILED, error="last stage decode OOM"))
+        writers[1].enqueue(_StepEvent(commands[-1].batch_id, _StepEventKind.FAILED, error="last stage decode OOM"))
         error_worker.join(timeout=2)
         assert not error_worker.is_alive()
         assert len(error_box) == 1 and "last stage decode OOM" in str(error_box[0])
@@ -229,14 +243,13 @@ def test_stage_leader_emits_once_for_dp_rank_zero(monkeypatch, tp, sp, cfg, dp, 
     import vllm.distributed.parallel_state as vllm_parallel_state
 
     import vllm_omni.diffusion.distributed.parallel_state as parallel_state
-    from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
+    from vllm_omni.diffusion.worker.diffusion_worker import _is_stage_leader
 
     monkeypatch.setattr(vllm_parallel_state, "get_tensor_model_parallel_rank", lambda: tp)
     monkeypatch.setattr(parallel_state, "get_sequence_parallel_rank", lambda: sp)
     monkeypatch.setattr(parallel_state, "get_classifier_free_guidance_rank", lambda: cfg)
     monkeypatch.setattr(parallel_state, "get_data_parallel_rank", lambda: dp)
-    worker = WorkerProc.__new__(WorkerProc)
-    assert worker._is_stage_leader() is expected
+    assert _is_stage_leader() is expected
 
 
 def test_last_stage_event_retains_local_runner_result(monkeypatch):
@@ -257,12 +270,12 @@ def test_last_stage_event_retains_local_runner_result(monkeypatch):
     worker._async_output_queue = None
     worker.result_mq = object()
     worker.worker = SimpleNamespace(execute_method=lambda *args, **kwargs: result)
-    replies: list[StepEvent] = []
+    replies: list[_StepEvent] = []
     worker._enqueue_result = replies.append
 
-    worker._execute_step_batch(ExecuteStep("batch", _scheduled_step()))
+    worker._execute_step_batch(_ExecuteStep("batch", _scheduled_step()))
 
     assert len(replies) == 1
     assert replies[0].batch_id == "batch"
-    assert replies[0].kind == StepEventKind.STEP_RESULT
+    assert replies[0].kind == _StepEventKind.STEP_RESULT
     assert replies[0].result is result

@@ -13,11 +13,12 @@ from dataclasses import dataclass
 
 import pytest
 
-from vllm_omni.diffusion.data import DiffusionOutput, ExecuteStep, OmniDiffusionConfig, StepEvent, StepEventKind
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode, _RpcTask
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched import StepScheduler
+from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput, RunnerOutput
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -26,20 +27,22 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
 @dataclass
 class _SubmittedBatch:
-    command: ExecuteStep
-    on_event: Callable[[StepEvent], None]
+    batch_id: str
+    scheduler_output: DiffusionSchedulerOutput
+    on_progress: Callable[[str, BaseRunnerOutput | None], None]
+    on_failure: Callable[[Exception], None]
     finished: bool = False
 
     def entry(self) -> None:
-        self.on_event(StepEvent(self.command.batch_id, StepEventKind.ENTRY_READY))
+        self.on_progress(self.batch_id, None)
 
     def complete(self, result: BaseRunnerOutput) -> None:
         self.finished = True
-        self.on_event(StepEvent(self.command.batch_id, StepEventKind.STEP_RESULT, result=result))
+        self.on_progress(self.batch_id, result)
 
     def fail(self, error: str) -> None:
         self.finished = True
-        self.on_event(StepEvent(self.command.batch_id, StepEventKind.FAILED, error=error))
+        self.on_failure(RuntimeError(error))
 
 
 class _PipelineExecutor:
@@ -51,11 +54,16 @@ class _PipelineExecutor:
         self.rpc_calls: list[str] = []
         self.shutdown_calls: int = 0
 
-    def register_failure_callback(self, callback: Callable[[], None]) -> None:
-        self.failure_callback = callback
+    def register_step_callbacks(
+        self,
+        on_progress: Callable[[str, BaseRunnerOutput | None], None],
+        on_failure: Callable[[Exception], None],
+    ) -> None:
+        self.on_progress = on_progress
+        self.on_failure = on_failure
 
-    def submit_step(self, command: ExecuteStep, on_event: Callable[[StepEvent], None]) -> None:
-        self.batches.append(_SubmittedBatch(command, on_event))
+    def submit_step(self, batch_id: str, scheduler_output: DiffusionSchedulerOutput) -> None:
+        self.batches.append(_SubmittedBatch(batch_id, scheduler_output, self.on_progress, self.on_failure))
 
     def collective_rpc(self, method: str, **kwargs):
         self.rpc_calls.append(method)
@@ -111,7 +119,7 @@ def _running_engine(*, max_concurrent_batches: int = 2, max_num_seqs: int = 1, s
             engine.stop_event.set()
             for batch in engine.executor.batches:
                 if not batch.finished:
-                    batch.complete(_step_output(*batch.command.scheduler_output.scheduled_request_ids))
+                    batch.complete(_step_output(*batch.scheduler_output.scheduled_request_ids))
             engine._cv.notify_all()
         engine.worker_thread.join(timeout=3)
         assert not engine.worker_thread.is_alive()
@@ -190,7 +198,7 @@ async def test_pp0_readiness_submits_next_request_before_fifo_result_retirement(
         await _wait_until(lambda: len(engine.executor.batches) == 2)
 
         batch_1 = engine.executor.batches[1]
-        sched_b = batch_1.command.scheduler_output
+        sched_b = batch_1.scheduler_output
         assert sched_b.scheduled_request_ids == ["b"]
         batch_1.entry()
         batch_1.complete(_step_output("b"))
@@ -221,7 +229,7 @@ async def test_result_before_entry_allows_next_batch_but_late_entry_does_not_rel
 
         batches[1].entry()
         await _wait_until(lambda: len(batches) == 3)
-        assert batches[2].command.scheduler_output.scheduled_request_ids == ["c"]
+        assert batches[2].scheduler_output.scheduled_request_ids == ["c"]
 
 
 @pytest.mark.asyncio
@@ -231,18 +239,18 @@ async def test_c8_dispatches_waiting_request_until_continuation_latent_is_ready(
         for request_id, size, steps in (("q0", 1024, 2), ("q1", 512, 1), ("q2", 768, 1)):
             _add_request(engine, request_id, size=size, steps=steps)
         await _wait_until(lambda: len(batches) == 1)
-        assert batches[0].command.scheduler_output.scheduled_request_ids == ["q0"]
+        assert batches[0].scheduler_output.scheduled_request_ids == ["q0"]
         batches[0].entry()
         await _wait_until(lambda: len(batches) == 2)
-        assert batches[1].command.scheduler_output.scheduled_request_ids == ["q1"]
+        assert batches[1].scheduler_output.scheduled_request_ids == ["q1"]
         batches[1].entry()
         await _wait_until(lambda: len(batches) == 3)
-        assert batches[2].command.scheduler_output.scheduled_request_ids == ["q2"]
+        assert batches[2].scheduler_output.scheduled_request_ids == ["q2"]
 
         batches[0].complete(_step_output("q0", finished=False))
         batches[2].entry()
         await _wait_until(lambda: len(batches) == 4)
-        assert batches[3].command.scheduler_output.scheduled_cached_reqs.request_ids == ["q0"]
+        assert batches[3].scheduler_output.scheduled_cached_reqs.request_ids == ["q0"]
 
 
 @pytest.mark.asyncio
@@ -366,24 +374,22 @@ async def test_deferred_abort_in_flight_batch_retires_as_aborted():
         stream_b = _add_request(engine, "b", steps=2)
         await _wait_until(lambda: len(engine.executor.batches) == 1)
         batch_0 = engine.executor.batches[0]
-        sched_0 = batch_0.command.scheduler_output
+        sched_0 = batch_0.scheduler_output
         assert sched_0.scheduled_request_ids == ["a", "b"]
 
         engine.abort("a")
         await asyncio.sleep(0.03)
         # Abort of an in-flight batch member stays deferred until step retirement.
         assert stream_a.empty()
-        assert "a" in engine._deferred_pipeline_aborts
 
         batch_0.entry()
         batch_0.complete(_step_output("a", "b", finished=False))
         await _wait_until(lambda: len(engine.executor.batches) == 2)
         out_a = stream_a.get_nowait()
         assert out_a.aborted is True and out_a.finished is True
-        assert "a" not in engine._deferred_pipeline_aborts
 
         batch_1 = engine.executor.batches[1]
-        sched_1 = batch_1.command.scheduler_output
+        sched_1 = batch_1.scheduler_output
         assert sched_1.scheduled_request_ids == ["b"]
         batch_1.entry()
         batch_1.complete(_step_output("b"))
@@ -524,7 +530,7 @@ async def test_submit_step_failure_fails_engine_and_propagates_to_request_and_rp
             before_submit.set()
             assert allow_submit.wait(2)
 
-        def failing_submit(_command, _on_event):
+        def failing_submit(_batch_id, _scheduler_output):
             raise submit_error
 
         engine._prepare_kv_for_forward = gated_prepare  # type: ignore[method-assign]
@@ -551,18 +557,18 @@ async def test_completion_between_retire_scan_and_wait_does_not_hang(fail_pp0):
     scan_saw_pending = threading.Event()
     allow_wait_phase = threading.Event()
     with _running_engine(max_concurrent_batches=1) as engine:
-        orig_retire = engine._retire_ready_results
+        orig_retire = engine._commit_ready_steps
         armed = False
 
         def gated_retire():
             nonlocal armed
             orig_retire()
-            if not armed and engine._pending_batches:
+            if not armed and engine._step_window.has_pending:
                 armed = True
                 scan_saw_pending.set()
                 assert allow_wait_phase.wait(2)
 
-        engine._retire_ready_results = gated_retire  # type: ignore[method-assign]
+        engine._commit_ready_steps = gated_retire  # type: ignore[method-assign]
         output = _add_request(engine, "a")
         try:
             assert await asyncio.to_thread(scan_saw_pending.wait, 2)
@@ -591,7 +597,7 @@ async def test_queued_abort_before_final_retirement_wins_over_completion():
         stream_b = _add_request(engine, "b")
         await _wait_until(lambda: len(engine.executor.batches) == 1)
         batch_0 = engine.executor.batches[0]
-        sched_0 = batch_0.command.scheduler_output
+        sched_0 = batch_0.scheduler_output
         assert sched_0.scheduled_request_ids == ["a", "b"]
 
         # Hold the condition lock so abort and final step completion become visible
@@ -629,7 +635,7 @@ async def test_abort_defers_inflight_before_kv_drain_reentry():
             nonlocal reentered
             if drain_request_ids and not reentered:
                 reentered = True
-                engine._retire_ready_results()
+                engine._commit_ready_steps()
             return orig_poll(drain_request_ids=drain_request_ids)
 
         engine._poll_native_kv = reentrant_poll  # type: ignore[method-assign]

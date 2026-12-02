@@ -14,8 +14,14 @@ import torch
 import vllm_omni.diffusion.distributed.parallel_state as parallel_state
 import vllm_omni.diffusion.ipc as diffusion_ipc
 import vllm_omni.diffusion.worker.diffusion_worker as worker_module
-from vllm_omni.diffusion.data import DiffusionOutput, ExecuteStep, StepEvent, StepEventKind
-from vllm_omni.diffusion.ipc import pack_diffusion_output_shm, unpack_diffusion_output_shm
+from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.ipc import (
+    _ExecuteStep,
+    _StepEvent,
+    _StepEventKind,
+    pack_diffusion_output_shm,
+    unpack_diffusion_output_shm,
+)
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput
 from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
 from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
@@ -39,7 +45,7 @@ def _worker(monkeypatch, outputs):
         device=torch.device("cpu"),
         execute_method=lambda *args, **kwargs: next(outputs),
     )
-    monkeypatch.setattr(proc, "_is_stage_leader", lambda: True)
+    monkeypatch.setattr(worker_module, "_is_stage_leader", lambda: True)
     monkeypatch.setattr(parallel_state, "get_pipeline_parallel_rank", lambda: 1)
     monkeypatch.setattr(parallel_state, "get_pipeline_parallel_world_size", lambda: 2)
     fake_torch = MagicMock()
@@ -50,7 +56,7 @@ def _worker(monkeypatch, outputs):
 
 def _run_step(proc: WorkerProc, batch_id: str) -> None:
     scheduler_output = DiffusionSchedulerOutput(0, [], CachedRequestData(request_ids=[]), set(), 0, 0)
-    proc._execute_step_batch(ExecuteStep(batch_id, scheduler_output))
+    proc._execute_step_batch(_ExecuteStep(batch_id, scheduler_output))
 
 
 def _output(request_id, *, finished=True, dtype=torch.float32):
@@ -108,8 +114,8 @@ def test_last_stage_defers_non_terminal_result_until_device_event_without_blocki
         release.set()
         reply0 = proc.result_mq.get(timeout=2)
         reply1 = proc.result_mq.get(timeout=2)
-        assert isinstance(reply0, StepEvent) and reply0.batch_id == "r0" and reply0.result is step0
-        assert isinstance(reply1, StepEvent) and reply1.batch_id == "r1" and reply1.result is step1
+        assert isinstance(reply0, _StepEvent) and reply0.batch_id == "r0" and reply0.result is step0
+        assert isinstance(reply1, _StepEvent) and reply1.batch_id == "r1" and reply1.result is step1
         event1.synchronize.assert_called_once()
         stream.wait_event.assert_not_called()
         stream.synchronize.assert_not_called()
@@ -119,7 +125,7 @@ def test_last_stage_defers_non_terminal_result_until_device_event_without_blocki
         worker_module.torch.accelerator.is_available.return_value = False
         _run_step(proc, "r2")
         reply2 = proc.result_mq.get_nowait()
-        assert isinstance(reply2, StepEvent) and reply2.batch_id == "r2" and reply2.result is step2
+        assert isinstance(reply2, _StepEvent) and reply2.batch_id == "r2" and reply2.result is step2
         assert proc._async_output_queue.empty()
     finally:
         release.set()
@@ -139,7 +145,7 @@ def test_deferred_step_event_failure_completes_result_role_with_error(monkeypatc
     proc._async_output_loop()
 
     reply = proc.result_mq.get_nowait()
-    assert isinstance(reply, StepEvent) and reply.batch_id == "r0"
+    assert isinstance(reply, _StepEvent) and reply.batch_id == "r0"
     assert reply.error and "device step failed" in reply.error
     assert proc.drain_async_outputs(timeout=0)
 
@@ -153,7 +159,7 @@ def test_non_terminal_step_event_record_failure_sends_error_reply(monkeypatch):
     _run_step(proc, "r0")
 
     reply = proc.result_mq.get_nowait()
-    assert reply.kind == StepEventKind.FAILED and reply.batch_id == "r0"
+    assert reply.kind == _StepEventKind.FAILED and reply.batch_id == "r0"
     assert reply.result is None
     assert reply.error and "event record failed" in reply.error
     assert proc.result_mq.empty()
@@ -197,14 +203,14 @@ def test_terminal_pack_does_not_block_next_step_and_preserves_output(monkeypatch
         assert proc.result_mq.empty()
         release.set()
         reply = proc.result_mq.get(timeout=2)
-        assert isinstance(reply, StepEvent) and reply.batch_id == "r0" and reply.error is None
+        assert isinstance(reply, _StepEvent) and reply.batch_id == "r0" and reply.error is None
         assert reply.result.runner_outputs[0].result.output["__tensor_shm__"] is True
         unpack_diffusion_output_shm(reply.result)
         assert torch.equal(reply.result.runner_outputs[0].result.output, expected)
         assert reply.result.runner_outputs[0].result.output.dtype == dtype
         assert reply.result.runner_outputs[0].request_id == "q0"
         next_reply = proc.result_mq.get(timeout=2)
-        assert isinstance(next_reply, StepEvent) and next_reply.batch_id == "r1" and next_reply.error is None
+        assert isinstance(next_reply, _StepEvent) and next_reply.batch_id == "r1" and next_reply.error is None
         assert next_reply.result is next_step
         assert proc.drain_async_outputs(timeout=1)
         stream.wait_event.assert_called_once()
@@ -232,7 +238,7 @@ def test_terminal_pack_failure_completes_original_rpc_with_error(monkeypatch):
     proc._async_output_queue.put(None)
     proc._async_output_loop()
     reply = proc.result_mq.get_nowait()
-    assert isinstance(reply, StepEvent) and reply.batch_id == "r0"
+    assert isinstance(reply, _StepEvent) and reply.batch_id == "r0"
     assert reply.error and reply.result is None
     assert proc.drain_async_outputs(timeout=0)
     assert proc.result_mq.empty()

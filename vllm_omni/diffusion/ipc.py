@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""IPC utilities for transferring large tensors via POSIX shared memory.
+"""Diffusion worker IPC messages and shared-memory payload helpers.
 
-Used by Hop1 (GPU worker <-> scheduler) to avoid pickling large video tensors
-through the MessageQueue. Tensors above ``_SHM_TENSOR_THRESHOLD`` are copied
-into a named shared-memory segment; only a lightweight metadata dict is
-serialised through the queue.
+The Engine and workers exchange Step-PP commands and events over MessageQueue.
+Large output tensors travel via POSIX shared memory. Only their metadata is
+serialized through the queue.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Any, TypeGuard
+from dataclasses import dataclass
+from enum import Enum
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 import numpy as np
 import torch
@@ -32,6 +33,10 @@ from vllm_omni.diffusion.media import (
     VideoValueRange,
 )
 
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
+    from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
+
 _SHM_TENSOR_THRESHOLD = 1_000_000  # 1 MB
 DIFFUSION_RPC_RESULT_ENVELOPE = "diffusion_rpc_result"
 _DIFFUSION_MEDIA_WIRE_TYPE = "diffusion_media_v1"
@@ -44,6 +49,30 @@ _failed_shm_copies: list[tuple[Any, torch.Tensor, torch.Tensor, torch.Stream]] =
 # Sentinel so compute-then-assign packing can tell "field not packed" apart from
 # "field packed to None".
 _UNSET = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _ExecuteStep:
+    """One Step-PP batch broadcast to all ranks."""
+
+    batch_id: str
+    scheduler_output: DiffusionSchedulerOutput
+
+
+class _StepEventKind(Enum):
+    ENTRY_READY = "entry_ready"
+    STEP_RESULT = "step_result"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class _StepEvent:
+    """PP stage completion or failure for a dispatched batch."""
+
+    batch_id: str
+    kind: _StepEventKind
+    result: BaseRunnerOutput | None = None
+    error: str | None = None
 
 
 class _SharedMemoryLease:
