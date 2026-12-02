@@ -377,16 +377,16 @@ but either message may reach the executor first. The result pump and
 #### Step PP completion
 
 The Engine registers one completion consumer when its busy loop starts.
-`submit_step(batch_id, scheduler_output)` then broadcasts a step to every rank.
-The executor owns the private `diffusion/ipc.py` envelopes and decodes replies
-on its existing result pumps. Blocking `execute_step()` during warmup waits
-for the last stage independently.
+`submit_step(batch_id, scheduler_output)` uses the batch ID as the RPC ID and
+broadcasts `execute_stepwise` to every rank. The Executor uses the same async
+RPC submission, pending futures, and result pumps as request execution.
+Blocking `execute_step()` during warmup waits on the RPC future.
 
 | Producer | Event | Completion boundary |
 | --- | --- | --- |
-| First-stage leader | `ENTRY_READY` | Local execution returned; the Engine may submit another batch if capacity permits |
-| Last-stage leader | `STEP_RESULT` | The step result is ready (including decode and output packing for finished requests) |
-| Any worker | `FAILED` | A step failed; all pending batches fail and the executor is marked dead |
+| First-stage leader | RPC progress | Local execution returned; the Engine may submit another batch while the RPC stays pending |
+| Last-stage leader | `RPC_RESULT` | The step result is ready (including decode and output packing for finished requests) |
+| Any worker | Worker execution failure | A step failed; all pending RPCs fail and the executor is marked dead |
 
 The Engine's step window has one entry slot and a bounded set of in-flight
 batches. Entry readiness or a result releases only the matching entry slot.
