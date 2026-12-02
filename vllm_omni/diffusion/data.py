@@ -54,6 +54,9 @@ from vllm_omni.quantization import build_quant_config
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ProfilerConfig
 
+    from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
+    from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
+
 # Import after TYPE_CHECKING to avoid circular imports at runtime
 # The actual import is deferred to __post_init__ to avoid import order issues
 
@@ -2313,18 +2316,27 @@ class AsyncDiffusionOutput:
     chunk_index: int | None = None
 
 
-@dataclass
-class RpcReply:
-    """One reply for a role-based RPC request.
+@dataclass(frozen=True, slots=True)
+class ExecuteStep:
+    """One Step-PP batch broadcast to all ranks."""
 
-    For Step-PP two-phase completion: each role (entry, result) gets
-    an independent rpc_id, and the corresponding stage leader sends
-    one RpcReply per role. This avoids per-rank aggregation and works
-    naturally with PP×TP.
-    """
+    batch_id: str
+    scheduler_output: "DiffusionSchedulerOutput"
 
-    rpc_id: str
-    result: Any = None
+
+class StepEventKind(Enum):
+    ENTRY_READY = "entry_ready"
+    STEP_RESULT = "step_result"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class StepEvent:
+    """PP stage completion or failure for a dispatched batch."""
+
+    batch_id: str
+    kind: StepEventKind
+    result: "BaseRunnerOutput | None" = None
     error: str | None = None
 
 
