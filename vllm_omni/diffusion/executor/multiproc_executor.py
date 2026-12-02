@@ -28,14 +28,17 @@ from vllm_omni.diffusion.data import (
     AsyncDiffusionOutput,
     AsyncOutputKind,
     DiffusionOutput,
-    ExecuteStep,
-    StepEvent,
-    StepEventKind,
     uses_rank_local_dp_concurrency,
 )
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
-from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE, unpack_diffusion_output_shm
+from vllm_omni.diffusion.ipc import (
+    DIFFUSION_RPC_RESULT_ENVELOPE,
+    _ExecuteStep,
+    _StepEvent,
+    _StepEventKind,
+    unpack_diffusion_output_shm,
+)
 from vllm_omni.diffusion.sched.request_scheduler import (
     build_rank_local_dp_extra_args_signature,
     build_request_batch_sampling_params_key,
@@ -61,6 +64,7 @@ _NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
 _WORKER_TERMINATE_GRACE_S = 5.0
 _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
+_SYNC_STEP_PREFIX = "sync-step-"
 
 
 @dataclass
@@ -138,6 +142,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     # Class-level defaults so tests using object.__new__ (without _init_executor)
     # don't hit AttributeError when collective_rpc accesses these.
     _rpc_wave_id: int = 0
+    _step_callbacks: tuple[Callable[[str, BaseRunnerOutput | None], None], Callable[[Exception], None]] | None = None
+    _sync_step: tuple[str, concurrent.futures.Future[BaseRunnerOutput]] | None = None
 
     def _init_executor(self) -> None:
         self._processes: list[mp.Process] = []
@@ -186,7 +192,6 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self._rpc_id_counter = 0
         self._rpc_id_lock = threading.Lock()
         self._rpc_futures: dict[str, concurrent.futures.Future[AsyncDiffusionOutput]] = {}
-        self._step_handlers: dict[str, Callable[[StepEvent], None]] = {}
         self._output_futures: dict[str, concurrent.futures.Future[DiffusionOutput]] = {}
         self._completed_outputs: dict[str, concurrent.futures.Future[DiffusionOutput]] = {}
         self._batch_split_map: dict[str, dict[str, str]] = {}  # batch_id -> {per_req_id: request_id}
@@ -768,17 +773,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         pipeline_parallel_size = max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
         try:
             if getattr(self.od_config, "step_execution", False) and pipeline_parallel_size > 1:
-                completion: concurrent.futures.Future[BaseRunnerOutput] = concurrent.futures.Future()
-
-                def complete(event: StepEvent) -> None:
-                    if event.kind == StepEventKind.FAILED:
-                        try_set_exception(completion, RuntimeError(event.error))
-                    elif event.kind == StepEventKind.STEP_RESULT:
-                        assert event.result is not None
-                        try_set_result(completion, event.result)
-
-                self.submit_step(ExecuteStep(f"sync-step-{self._next_rpc_id()}", scheduler_output), complete)
-                result = completion.result(timeout=_DLO_DP_WAVE_TIMEOUT_S)
+                result = self._execute_step_blocking(scheduler_output)
             else:
                 result = self.collective_rpc(
                     "execute_stepwise",
@@ -795,24 +790,47 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             return result
         raise RuntimeError(f"Unexpected response type for execute_step: {type(result)!r}")
 
-    def submit_step(self, command: ExecuteStep, on_event: Callable[[StepEvent], None]) -> None:
-        batch_id = command.batch_id
+    def _execute_step_blocking(self, output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
+        batch_id = f"{_SYNC_STEP_PREFIX}{self._next_rpc_id()}"
+        completion: concurrent.futures.Future[BaseRunnerOutput] = concurrent.futures.Future()
+        with self._futures_lock:
+            self._ensure_open()
+            if self._is_failed:
+                raise EngineDeadError()
+            if self._sync_step is not None:
+                raise RuntimeError("A blocking Step-PP batch is already pending")
+            broadcast_mq = self._broadcast_mq
+            assert broadcast_mq is not None
+            self._sync_step = (batch_id, completion)
+
+        try:
+            broadcast_mq.enqueue(_ExecuteStep(batch_id, output))
+            return completion.result(timeout=_DLO_DP_WAVE_TIMEOUT_S)
+        finally:
+            with self._futures_lock:
+                self._sync_step = None
+
+    def register_step_callbacks(
+        self,
+        on_progress: Callable[[str, BaseRunnerOutput | None], None],
+        on_failure: Callable[[Exception], None],
+    ) -> None:
+        with self._futures_lock:
+            if not self.is_dead:
+                if self._step_callbacks is not None:
+                    raise RuntimeError("Step-PP callbacks are already registered")
+                self._step_callbacks = (on_progress, on_failure)
+                return
+        on_failure(EngineDeadError())
+
+    def submit_step(self, batch_id: str, scheduler_output: DiffusionSchedulerOutput) -> None:
         with self._futures_lock:
             self._ensure_open()
             if self._is_failed:
                 raise EngineDeadError()
             broadcast_mq = self._broadcast_mq
             assert broadcast_mq is not None
-            if batch_id in self._step_handlers:
-                raise ValueError(f"Step-PP batch {batch_id} is already pending")
-            self._step_handlers[batch_id] = on_event
-
-        try:
-            broadcast_mq.enqueue(command)
-        except BaseException:
-            with self._futures_lock:
-                self._step_handlers.pop(batch_id, None)
-            raise
+        broadcast_mq.enqueue(_ExecuteStep(batch_id, scheduler_output))
 
     def collective_rpc(
         self,
@@ -996,7 +1014,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     break
                 continue
 
-            if isinstance(msg, StepEvent):
+            if isinstance(msg, _StepEvent):
                 self._deliver_step_event(msg)
                 continue
 
@@ -1140,8 +1158,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     return
                 self._finish_output(per_req_id, per_req_result, None)
 
-    def _deliver_step_event(self, event: StepEvent) -> None:
-        if event.kind == StepEventKind.STEP_RESULT:
+    def _deliver_step_event(self, event: _StepEvent) -> None:
+        if event.kind == _StepEventKind.STEP_RESULT:
             # Unpack even when the consumer has shut down: this unlinks SHM.
             try:
                 if event.result is None:
@@ -1149,41 +1167,51 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 unpack_diffusion_output_shm(event.result)
             except Exception:
                 logger.exception("Cannot unpack Step-PP result for batch %s", event.batch_id)
-                event = StepEvent(event.batch_id, StepEventKind.FAILED, error="Cannot unpack Step-PP result")
+                event = _StepEvent(event.batch_id, _StepEventKind.FAILED, error="Cannot unpack Step-PP result")
 
-        with self._futures_lock:
-            if self._closed or self._is_failed:
-                return
-            if event.kind == StepEventKind.FAILED:
-                self._is_failed = True
-                handlers, self._step_handlers = self._step_handlers, {}
-            else:
-                # The result implies entry readiness. Stop routing entry
-                # events for this batch once the result has been taken.
-                handler = (
-                    self._step_handlers.pop(event.batch_id, None)
-                    if event.kind == StepEventKind.STEP_RESULT
-                    else self._step_handlers.get(event.batch_id)
-                )
-
-        # Deliver outside the executor lock: the consumer can take the Engine
-        # condition, and Engine control paths can call into this executor.
-        if event.kind != StepEventKind.FAILED:
-            if handler is not None:
-                handler(event)
+        if event.kind == _StepEventKind.FAILED:
+            error = RuntimeError(event.error or "Step-PP worker failed")
+            # Any rank can fail, even after its batch was committed by the Engine.
+            if self._close_step_channel(error, worker_failed=True):
+                logger.error("Step-PP batch %s failed: %s", event.batch_id, error)
+                for callback in self._failure_callbacks:
+                    try:
+                        callback()
+                    except Exception:
+                        logger.exception("Failure callback raised")
             return
 
-        error = event.error or "Step-PP worker failed"
-        logger.error("Step-PP batch %s failed: %s", event.batch_id, error)
-        for batch_id, on_event in handlers.items():
-            on_event(StepEvent(batch_id, StepEventKind.FAILED, error=error))
-        # An error from any rank is fatal even if that batch's result has
-        # already been delivered and there are no outstanding handlers.
-        for callback in self._failure_callbacks:
+        with self._futures_lock:
+            if self.is_dead:
+                return
+            sync_step = self._sync_step
+            callbacks = self._step_callbacks
+
+        # Never take the Engine condition while holding the executor lock.
+        # A blocking caller can own that condition, so its events bypass the Engine.
+        if event.batch_id.startswith(_SYNC_STEP_PREFIX):
+            if event.result is not None and sync_step is not None and sync_step[0] == event.batch_id:
+                try_set_result(sync_step[1], event.result)
+        elif callbacks is not None:
+            callbacks[0](event.batch_id, event.result)
+
+    def _close_step_channel(self, error: Exception, *, worker_failed: bool = False) -> bool:
+        with self._futures_lock:
+            if worker_failed:
+                if self.is_dead:
+                    return False
+                self._is_failed = True
+            sync_step = self._sync_step
+            callbacks, self._step_callbacks = self._step_callbacks, None
+
+        if sync_step is not None:
+            try_set_exception(sync_step[1], error)
+        if callbacks is not None:
             try:
-                callback()
+                callbacks[1](error)
             except Exception:
-                logger.exception("Failure callback raised")
+                logger.exception("Step-PP failure callback raised")
+        return True
 
     def describe_pending_state(self, async_output_id: str | None = None) -> str:
         """Summarize async-output bookkeeping for diagnosing stuck waits."""
@@ -1242,7 +1270,6 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     *self._output_futures.values(),
                 ]
                 self._rpc_futures.clear()
-                step_handlers, self._step_handlers = self._step_handlers, {}
                 self._output_futures.clear()
                 self._batch_split_map.clear()
                 # Cached async outputs hold unpacked tensors; drop them so they
@@ -1252,8 +1279,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             for fut in pending_futures:
                 if not fut.done():
                     try_set_exception(fut, RuntimeError("Executor shut down"))
-            for batch_id, on_event in step_handlers.items():
-                on_event(StepEvent(batch_id, StepEventKind.FAILED, error="Executor shut down"))
+            self._close_step_channel(RuntimeError("Executor shut down"))
             self._processes = (cleaner.processes or []) if cleaner is not None else []
             if not self._processes:
                 self._shutdown_cleaner = None

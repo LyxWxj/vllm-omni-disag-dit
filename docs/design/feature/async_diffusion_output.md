@@ -113,7 +113,7 @@ the previous video; the engine must not force that storage to be released.
 3. **ResultPumpThread** (`multiproc_executor.py`): Sole reader of `result_mq` when enabled. Dispatches messages:
    - `COMPUTE_DONE` / `RPC_RESULT` → resolves `_rpc_futures[rpc_id]`
    - `OUTPUT_READY` → resolves `_output_futures[async_output_id]` (with batch split via `_batch_split_map`)
-   - `StepEvent` → delivers entry readiness, result, or failure for the batch ID
+   - `_StepEvent` → delivers entry readiness, result, or failure for the batch ID
    - Other messages → `_sync_result_buffer` for other RPCs
 
 4. **collective_rpc() two-path dispatch** (`multiproc_executor.py`):
@@ -236,7 +236,10 @@ Client streaming (`streaming_output=True`):
 Background D2H/SHM packing (finals / side-stream transport, separate from
 client streaming) requires no additional configuration: it is enabled
 automatically for request-mode (`step_execution=False`) and for non-streaming,
-all-terminal batches in Step PP (`pipeline_parallel_size > 1`).
+all-terminal batches in Step PP (`pipeline_parallel_size > 1`). Non-terminal
+Step-PP batches with no output payload use the same background queue to wait
+on a device event without copying or packing tensors. Streaming outputs and
+mixed batches with a payload still use inline transport.
 
 | Execution mode | Background output packing | Result pump | Worker background thread |
 | --- | --- | --- | --- |

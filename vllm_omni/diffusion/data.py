@@ -54,9 +54,6 @@ from vllm_omni.quantization import build_quant_config
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ProfilerConfig
 
-    from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
-    from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
-
 # Import after TYPE_CHECKING to avoid circular imports at runtime
 # The actual import is deferred to __post_init__ to avoid import order issues
 
@@ -2314,30 +2311,6 @@ class AsyncDiffusionOutput:
     error: str | None = None
     request_id: str | None = None
     chunk_index: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ExecuteStep:
-    """One Step-PP batch broadcast to all ranks."""
-
-    batch_id: str
-    scheduler_output: "DiffusionSchedulerOutput"
-
-
-class StepEventKind(Enum):
-    ENTRY_READY = "entry_ready"
-    STEP_RESULT = "step_result"
-    FAILED = "failed"
-
-
-@dataclass(frozen=True, slots=True)
-class StepEvent:
-    """PP stage completion or failure for a dispatched batch."""
-
-    batch_id: str
-    kind: StepEventKind
-    result: "BaseRunnerOutput | None" = None
-    error: str | None = None
 
 
 class DiffusionRequestAbortedError(RuntimeError):

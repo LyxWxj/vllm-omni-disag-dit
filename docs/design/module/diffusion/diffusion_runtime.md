@@ -360,8 +360,11 @@ but either message may reach the executor first. The result pump and
 
 #### Step PP completion
 
-`submit_step()` broadcasts one `ExecuteStep` command to all workers. The command and its completion events share
-one batch ID. The existing executor result pumps deliver the events to the batch's consumer.
+The Engine registers one completion consumer when its busy loop starts.
+`submit_step(batch_id, scheduler_output)` then broadcasts a step to every rank.
+The executor owns the private `diffusion/ipc.py` envelopes and decodes replies
+on its existing result pumps. Blocking `execute_step()` during warmup waits
+for the last stage independently.
 
 | Producer | Event | Completion boundary |
 | --- | --- | --- |
@@ -369,9 +372,12 @@ one batch ID. The existing executor result pumps deliver the events to the batch
 | Last-stage leader | `STEP_RESULT` | The step result is ready (including decode and output packing for finished requests) |
 | Any worker | `FAILED` | A step failed; all pending batches fail and the executor is marked dead |
 
-The Engine retires results in submission order and returns batch capacity only after retirement. An entry event
-only releases the entry slot owned by its batch. A result that arrives first also acknowledges that batch's entry.
-The scheduler clears request-level in-flight state when it consumes the batch result.
+The Engine's step window has one entry slot and a bounded set of in-flight
+batches. Entry readiness or a result releases only the matching entry slot.
+A slot in the batch window is returned when the Engine commits its result,
+in dispatch order. The busy loop and control barriers use the same commit
+path, applying queued aborts before the scheduler consumes the result. The
+scheduler owns request-level in-flight state.
 
 `PipelineParallelMixin` owns activation and latent feedback communication. The Runner invokes optional pipeline
 hooks at input preparation and request retirement. It asks whether the step tail can repack the current latents

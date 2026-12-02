@@ -13,7 +13,7 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import KVConnectorOutput
 
-from vllm_omni.diffusion.data import DiffusionOutput, ExecuteStep, OmniDiffusionConfig, StepEvent
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.sched.interface import CachedRequestData
 
 if TYPE_CHECKING:
@@ -110,11 +110,16 @@ class DiffusionExecutor(ABC):
         """Execute step-mode work from a scheduler output."""
         pass
 
-    def submit_step(self, command: ExecuteStep, on_event: Callable[[StepEvent], None]) -> None:
-        """Broadcast a Step-PP batch and deliver events on executor threads.
+    def register_step_callbacks(
+        self,
+        on_progress: Callable[[str, BaseRunnerOutput | None], None],
+        on_failure: Callable[[Exception], None],
+    ) -> None:
+        """Bind the Step-PP consumer once. None output acknowledges entry; results also acknowledge entry."""
+        raise NotImplementedError(f"{type(self).__name__} does not support async step submission")
 
-        The consumer must handle entry and result arriving in either order.
-        """
+    def submit_step(self, batch_id: str, scheduler_output: DiffusionSchedulerOutput) -> None:
+        """Broadcast a batch for delivery to the registered Step-PP consumer."""
         raise NotImplementedError(f"{type(self).__name__} does not support async step submission")
 
     @abstractmethod
