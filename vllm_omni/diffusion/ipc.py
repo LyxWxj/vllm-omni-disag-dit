@@ -3,17 +3,15 @@
 
 """Diffusion worker IPC messages and shared-memory payload helpers.
 
-The Engine and workers exchange Step-PP commands and events over MessageQueue.
-Large output tensors travel via POSIX shared memory. Only their metadata is
-serialized through the queue.
+Workers exchange RPCs over MessageQueue. Large output tensors travel via
+POSIX shared memory. Only their metadata is serialized through the queue.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from enum import Enum
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import Any, TypeGuard
 
 import numpy as np
 import torch
@@ -33,10 +31,6 @@ from vllm_omni.diffusion.media import (
     VideoValueRange,
 )
 
-if TYPE_CHECKING:
-    from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
-    from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
-
 _SHM_TENSOR_THRESHOLD = 1_000_000  # 1 MB
 DIFFUSION_RPC_RESULT_ENVELOPE = "diffusion_rpc_result"
 _DIFFUSION_MEDIA_WIRE_TYPE = "diffusion_media_v1"
@@ -52,27 +46,18 @@ _UNSET = object()
 
 
 @dataclass(frozen=True, slots=True)
-class _ExecuteStep:
-    """One Step-PP batch broadcast to all ranks."""
+class _RpcProgress:
+    """An execution RPC can admit more work while its result is still pending."""
 
-    batch_id: str
-    scheduler_output: DiffusionSchedulerOutput
-
-
-class _StepEventKind(Enum):
-    ENTRY_READY = "entry_ready"
-    STEP_RESULT = "step_result"
-    FAILED = "failed"
+    rpc_id: str
 
 
 @dataclass(frozen=True, slots=True)
-class _StepEvent:
-    """PP stage completion or failure for a dispatched batch."""
+class _WorkerExecutionFailed:
+    """A rank failed in distributed execution, possibly after the RPC returned."""
 
-    batch_id: str
-    kind: _StepEventKind
-    result: BaseRunnerOutput | None = None
-    error: str | None = None
+    rpc_id: str
+    error: str
 
 
 class _SharedMemoryLease:

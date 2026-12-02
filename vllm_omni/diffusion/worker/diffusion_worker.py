@@ -71,9 +71,8 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.ipc import (
     DIFFUSION_RPC_RESULT_ENVELOPE,
-    _ExecuteStep,
-    _StepEvent,
-    _StepEventKind,
+    _RpcProgress,
+    _WorkerExecutionFailed,
     pack_diffusion_output_shm,
     payload_carries_typed_media,
 )
@@ -142,7 +141,7 @@ class _AsyncStepResult:
     """Last-stage reply whose device dependency was recorded by the RPC thread."""
 
     output: BaseRunnerOutput
-    batch_id: str
+    rpc_id: str
     gpu_event: torch.Event | None
     wait_only: bool = False
 
@@ -1964,17 +1963,17 @@ class WorkerProc:
                     d2h_stream.synchronize()
 
                 if isinstance(job, _AsyncStepResult):
-                    self._enqueue_result(_StepEvent(job.batch_id, _StepEventKind.STEP_RESULT, result=job.output))
+                    self._enqueue_result(
+                        AsyncDiffusionOutput(kind=AsyncOutputKind.RPC_RESULT, rpc_id=job.rpc_id, result=job.output)
+                    )
                 else:
                     if hasattr(job.output, "async_output_id") and job.output.async_output_id is None:
                         job.output.async_output_id = job.async_output_id
                     self._enqueue_result(self._async_output_message(job))
             except Exception as exc:
                 if isinstance(job, _AsyncStepResult):
-                    logger.exception("Background step result failed: %s", job.batch_id)
-                    self._enqueue_result(
-                        _StepEvent(job.batch_id, _StepEventKind.FAILED, error=f"Background step result failed: {exc}")
-                    )
+                    logger.exception("Background step result failed: %s", job.rpc_id)
+                    self._enqueue_result(_WorkerExecutionFailed(job.rpc_id, f"Background step result failed: {exc}"))
                 else:
                     logger.exception("Async output failed for id '%s'", job.async_output_id)
                     self._enqueue_result(self._async_output_message(job, error="Background D2H/SHM packing failed"))
@@ -2146,32 +2145,24 @@ class WorkerProc:
             logger.warning("RPC rank status gather returned missing entries for ranks: %s", missing_ranks)
         return [s for s in statuses if s is not None]
 
-    def _execute_step_batch(self, command: _ExecuteStep) -> None:
-        """Execute locally and publish the events owned by this PP stage."""
+    def _reply_to_step(self, rpc_id: str, result: BaseRunnerOutput, *, report_progress: bool) -> None:
+        """Publish the RPC replies owned by this PP stage."""
         from vllm_omni.diffusion.distributed.parallel_state import (
             get_pipeline_parallel_rank,
             get_pipeline_parallel_world_size,
         )
 
-        try:
-            result = self.worker.execute_method("execute_stepwise", command.scheduler_output)
-            if self.result_mq is None or not _is_stage_leader():
-                return
-            pp_rank = get_pipeline_parallel_rank()
-            if pp_rank == 0:
-                self._enqueue_result(_StepEvent(command.batch_id, _StepEventKind.ENTRY_READY))
+        if self.result_mq is None or not _is_stage_leader():
+            return
+        pp_rank = get_pipeline_parallel_rank()
+        if pp_rank == 0 and report_progress:
+            self._enqueue_result(_RpcProgress(rpc_id))
+        if pp_rank == get_pipeline_parallel_world_size() - 1:
+            if not isinstance(result, BaseRunnerOutput):
+                raise TypeError(f"Unexpected Step-PP result: {type(result)!r}")
+            self._publish_step_result(rpc_id, result)
 
-            if pp_rank == get_pipeline_parallel_world_size() - 1:
-                self._publish_step_result(command.batch_id, result)
-
-        except Exception as exc:
-            logger.exception("Step-PP batch %s failed on worker %s", command.batch_id, self.gpu_id)
-            _cleanup_after_execution_error(exc)
-
-            if self.result_mq is not None:
-                self._enqueue_result(_StepEvent(command.batch_id, _StepEventKind.FAILED, error=str(exc)))
-
-    def _publish_step_result(self, batch_id: str, result: BaseRunnerOutput) -> None:
+    def _publish_step_result(self, rpc_id: str, result: BaseRunnerOutput) -> None:
         batch_outputs = result.runner_outputs if isinstance(result, BatchRunnerOutput) else ()
         wait_only = bool(batch_outputs) and all(not item.finished and item.result is None for item in batch_outputs)
         if self._async_output_queue is not None:
@@ -2179,24 +2170,29 @@ class WorkerProc:
                 # Wait for the async forward/latent send, without packing an empty payload.
                 event = _record_nonblocking_step_event()
                 if event is not None:
-                    self._enqueue_output_job(_AsyncStepResult(result, batch_id, event, wait_only=True))
+                    self._enqueue_output_job(_AsyncStepResult(result, rpc_id, event, wait_only=True))
                     return
             elif batch_outputs and not self.od_config.streaming_output and all(item.finished for item in batch_outputs):
                 # Retired terminal states no longer own mutable output storage.
                 event = current_omni_platform.record_device_event()
-                self._enqueue_output_job(_AsyncStepResult(result, batch_id, event))
+                self._enqueue_output_job(_AsyncStepResult(result, rpc_id, event))
                 return
 
         # Streaming/mixed batches can still own live output tensors.
         if not wait_only:
             pack_diffusion_output_shm(result)
-        self._enqueue_result(_StepEvent(batch_id, _StepEventKind.STEP_RESULT, result=result))
+        self._enqueue_result(AsyncDiffusionOutput(kind=AsyncOutputKind.RPC_RESULT, rpc_id=rpc_id, result=result))
 
     def _execute_rpc(self, rpc_request: dict) -> tuple[object | None, bool]:
         """Execute an RPC request and indicate whether to reply."""
         method = rpc_request["method"]
         args = rpc_request.get("args", ())
         kwargs = rpc_request.get("kwargs", {})
+        if rpc_request.get("step_pp"):
+            result = self.worker.execute_method(method, *args, **kwargs)
+            self._reply_to_step(rpc_request["rpc_id"], result, report_progress=rpc_request["report_progress"])
+            return None, False
+
         output_rank = rpc_request.get("output_rank")
         exec_all_ranks = rpc_request.get("exec_all_ranks", False)
         collect_rank_status = rpc_request.get("collect_rank_status", False)
@@ -2319,10 +2315,6 @@ class WorkerProc:
                     continue
             if msg is None:
                 continue
-            if isinstance(msg, _ExecuteStep):
-                self._execute_step_batch(msg)
-                continue
-
             if len(msg) == 0:
                 logger.warning("Worker %s: Received empty payload, ignoring", self.gpu_id)
                 continue
@@ -2354,7 +2346,9 @@ class WorkerProc:
                     exec_all_ranks = msg.get("exec_all_ranks", False)
                     wave_id = msg.get("wave_id")
                     if self.result_mq is not None:
-                        if rpc_id is not None:
+                        if msg.get("step_pp"):
+                            self._enqueue_result(_WorkerExecutionFailed(msg["rpc_id"], error))
+                        elif rpc_id is not None:
                             # Async RPC: must complete the executor's pending
                             # future so collective_rpc() doesn't hang.
                             self._enqueue_result(
