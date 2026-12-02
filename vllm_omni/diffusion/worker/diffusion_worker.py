@@ -44,11 +44,13 @@ from vllm_omni.diffusion.data import (
     AsyncDiffusionOutput,
     AsyncOutputKind,
     DiffusionOutput,
+    ExecuteStep,
     OmniACK,
     OmniDiffusionConfig,
     OmniSleepTask,
     OmniWakeTask,
-    RpcReply,
+    StepEvent,
+    StepEventKind,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.kv_connector import (
@@ -2042,28 +2044,28 @@ class WorkerProc:
                 # writing the output tensors before the side stream reads.
                 if dependency is not None:
                     d2h_stream.wait_event(dependency)
-                payload = job.output.result if isinstance(job.output, RpcReply) else job.output
+                payload = job.output.result if isinstance(job.output, StepEvent) else job.output
                 pack_diffusion_output_shm(payload, d2h_stream=d2h_stream, **transport_options)
                 d2h_stream.synchronize()
                 if (
-                    not isinstance(job.output, RpcReply)
+                    not isinstance(job.output, StepEvent)
                     and job.output is not None
                     and hasattr(job.output, "async_output_id")
                     and getattr(job.output, "async_output_id", None) is None
                 ):
                     job.output.async_output_id = job.async_output_id
 
-                if isinstance(job.output, RpcReply):
-                    # PP step_done still means the final payload is ready. Only
-                    # the worker RPC loop is released early, not the Future.
+                if isinstance(job.output, StepEvent):
                     self._enqueue_result(job.output)
                 else:
                     self._enqueue_result(self._async_output_message(job))
             except Exception as exc:
                 logger.exception("Async output or step completion failed for id '%s'", job.async_output_id)
-                if isinstance(job.output, RpcReply):
+                if isinstance(job.output, StepEvent):
                     self._enqueue_result(
-                        RpcReply(rpc_id=job.output.rpc_id, error=f"Background step reply failed: {exc}")
+                        StepEvent(
+                            job.output.batch_id, StepEventKind.FAILED, error=f"Background step result failed: {exc}"
+                        )
                     )
                 else:
                     self._enqueue_result(
@@ -2076,7 +2078,7 @@ class WorkerProc:
             finally:
                 with self._async_output_done:
                     # Clamped: only items enqueued by _return_result, emit_chunk,
-                    # and deferred PP role replies are counted.
+                    # and deferred Step-PP results are counted.
                     self._async_output_pending = max(0, self._async_output_pending - 1)
                     if job.kind == AsyncOutputKind.CHUNK_READY:
                         self._chunk_output_pending = max(0, getattr(self, "_chunk_output_pending", 0) - 1)
@@ -2281,57 +2283,35 @@ class WorkerProc:
         event.record()
         return event
 
-    def _execute_role_rpc(self, rpc_request: dict) -> None:
-        """Execute a role-based RPC and send independent replies per role.
-
-        Two-phase Step-PP protocol: first stage leader replies "entry" (PP0 done),
-        last stage leader replies "result" (full step done), middle stages execute
-        but don't reply. Errors are fanned out to all reply_roles.
-        """
+    def _execute_step_batch(self, command: ExecuteStep) -> None:
+        """Execute locally and publish the events owned by this PP stage."""
         from vllm_omni.diffusion.distributed.parallel_state import (
             get_pipeline_parallel_rank,
             get_pipeline_parallel_world_size,
         )
-        from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
-
-        reply_roles = rpc_request.get("reply_roles", {})
-        if not reply_roles:
-            logger.warning("_execute_role_rpc called without reply_roles; ignoring")
-            return
-
-        # Determine this worker's role
-        pp_rank = get_pipeline_parallel_rank()
-        pp_size = get_pipeline_parallel_world_size()
-        is_leader = self._is_stage_leader()
-
-        is_first_stage_leader = (pp_rank == 0) and is_leader
-        is_last_stage_leader = (pp_rank == pp_size - 1) and is_leader
 
         try:
-            # Role selection owns reply routing. Preserve this rank's result;
-            # legacy primary-only routing drops the last PP rank's output.
-            local_rpc_request = {**rpc_request, "output_rank": self.gpu_id}
-            result, _ = self._execute_rpc(local_rpc_request)
+            result = self.worker.execute_method("execute_stepwise", command.scheduler_output)
+            if self.result_mq is None or not self._is_stage_leader():
+                return
+            pp_rank = get_pipeline_parallel_rank()
+            if pp_rank == 0:
+                self._enqueue_result(StepEvent(command.batch_id, StepEventKind.ENTRY_READY))
 
-            # Send role-based replies
-            if is_first_stage_leader and self.result_mq is not None:
-                # PP0 done: entry readiness with None result
-                self._enqueue_result(RpcReply(rpc_id=reply_roles["entry"], result=None))
-
-            if is_last_stage_leader and self.result_mq is not None:
-                reply = RpcReply(rpc_id=reply_roles["result"], result=result)
+            if pp_rank == get_pipeline_parallel_world_size() - 1:
+                reply = StepEvent(command.batch_id, StepEventKind.STEP_RESULT, result=result)
                 batch_outputs = result.runner_outputs if isinstance(result, BatchRunnerOutput) else ()
                 is_all_terminal = bool(batch_outputs) and all(item.finished for item in batch_outputs)
                 is_non_terminal_step = bool(batch_outputs) and all(
                     not item.finished and item.result is None for item in batch_outputs
                 )
-                deferred_job: tuple[RpcReply, str, Any] | None = None
+                deferred_job: tuple[StepEvent, str, Any] | None = None
                 if self._async_output_queue is not None and not self.od_config.streaming_output and is_all_terminal:
                     # Terminal states have been retired by the runner, so their
                     # output tensors cannot be reused by the next input batch.
                     # Streaming/mixed batches keep synchronous transport because
                     # their live states may still own mutable output storage.
-                    deferred_job = (reply, reply.rpc_id, current_omni_platform.record_device_event())
+                    deferred_job = (reply, command.batch_id, current_omni_platform.record_device_event())
                 elif self._async_output_queue is not None and is_non_terminal_step:
                     # Non-terminal steps carry no output tensors to pack, but
                     # their GPU forward and latent send are asynchronous. Wait
@@ -2340,7 +2320,7 @@ class WorkerProc:
                     # before this stage completes device execution.
                     step_event = self._record_nonblocking_step_event()
                     if step_event is not None:
-                        deferred_job = (reply, reply.rpc_id, _PendingStepEvent(step_event))
+                        deferred_job = (reply, command.batch_id, _PendingStepEvent(step_event))
 
                 if deferred_job is not None:
                     assert self._async_output_queue is not None
@@ -2348,19 +2328,16 @@ class WorkerProc:
                         self._async_output_pending += 1
                     self._async_output_queue.put(deferred_job)
                 else:
-                    if isinstance(result, BaseRunnerOutput) and not is_non_terminal_step:
+                    if not is_non_terminal_step:
                         pack_diffusion_output_shm(result)
                     self._enqueue_result(reply)
 
         except Exception as exc:
-            error_str = str(exc) or type(exc).__name__
-            logger.error("Role-based RPC %s failed: %s", rpc_request.get("method"), error_str, exc_info=True)
+            logger.exception("Step-PP batch %s failed on worker %s", command.batch_id, self.gpu_id)
             _cleanup_after_execution_error(exc)
 
-            # Fan out error to all roles so both futures complete
             if self.result_mq is not None:
-                for role_id in reply_roles.values():
-                    self._enqueue_result(RpcReply(rpc_id=role_id, error=error_str))
+                self._enqueue_result(StepEvent(command.batch_id, StepEventKind.FAILED, error=str(exc)))
 
     def _execute_rpc(self, rpc_request: dict) -> tuple[object | None, bool]:
         """Execute an RPC request and indicate whether to reply."""
@@ -2489,8 +2466,11 @@ class WorkerProc:
                     continue
             if msg is None:
                 continue
+            if isinstance(msg, ExecuteStep):
+                self._execute_step_batch(msg)
+                continue
 
-            if msg is None or len(msg) == 0:
+            if len(msg) == 0:
                 logger.warning("Worker %s: Received empty payload, ignoring", self.gpu_id)
                 continue
 
@@ -2505,16 +2485,11 @@ class WorkerProc:
                 self._return_result(ack)
             # Route message based on type
             elif isinstance(msg, dict) and msg.get("type") == "rpc":
+                rpc_id = msg.get("rpc_id")
                 try:
-                    # Two-phase Step-PP: check for reply_roles first
-                    if "reply_roles" in msg:
-                        self._execute_role_rpc(msg)
-                    else:
-                        # Legacy single-reply RPC path
-                        rpc_id = msg.get("rpc_id")
-                        result, should_reply = self._execute_rpc(msg)
-                        if should_reply:
-                            self._return_result(result, rpc_id=rpc_id)
+                    result, should_reply = self._execute_rpc(msg)
+                    if should_reply:
+                        self._return_result(result, rpc_id=rpc_id)
                 except Exception as e:
                     logger.error(f"Error processing RPC: {e}", exc_info=True)
                     error = str(e)
