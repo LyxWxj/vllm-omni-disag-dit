@@ -22,6 +22,20 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("pp_size", [2, 3])
+def test_teacache_rejects_qwen_pipeline_parallel_before_installing_hooks(pp_size):
+    from vllm_omni.diffusion.cache.teacache.backend import TeaCacheBackend
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    transformer = _model(0, 1)
+    transformer.parallel_config.pipeline_parallel_size = pp_size
+    backend = TeaCacheBackend(DiffusionCacheConfig())
+    with pytest.raises(ValueError, match="Qwen-Image TeaCache requires pipeline_parallel_size=1"):
+        backend.enable(SimpleNamespace(transformer=transformer))
+    assert not hasattr(transformer, "_hook_registry")
+    assert not backend.enabled
+
+
 @pytest.mark.parametrize("sp_size", [1, 2, 4])
 @pytest.mark.parametrize("packed", [False, True])
 def test_copy_engine_preflight_counts_dense_and_packed_tokens(sp_size, packed):

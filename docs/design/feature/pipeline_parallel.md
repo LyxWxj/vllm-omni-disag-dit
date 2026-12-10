@@ -103,6 +103,10 @@ in this budget. Receiving stages allocate persistent image and text buffers and 
 the original batch and sequence dimensions before running the transformer. Sequential
 CFG consumes each branch before the same buffers are reused for the next branch.
 
+Qwen-Image TeaCache requires `pipeline_parallel_size=1`. Its extractor owns the
+complete transformer block stack and final output projection. Cache setup validates
+this requirement before installing the hook.
+
 When a pipeline class is defined, `PipelineParallelMixin` wraps its `diffuse()` method and calls `_sync_pp_send()` in a
 `finally` block after `diffuse()` returns or raises. This keeps model code free of explicit PP cleanup while still
 ensuring that the final non-blocking PP send completes before decode or later collectives.
