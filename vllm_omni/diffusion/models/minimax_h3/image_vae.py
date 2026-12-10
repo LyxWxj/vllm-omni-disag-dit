@@ -391,6 +391,7 @@ class MiniMaxH3ImageVAE(nn.Module):
         self.decoder_tiling = bool(config.get("vae_decoder_tiling", 1))
         self.tile_size = int(config.get("vae_tile_size", 256))
         self.tile_overlap_min = int(config.get("vae_tile_overlap_min", 64))
+        self.assemble_decoder_tiles = _assemble_tiles
         self.encoder = _EncoderFCN3d(channels)
         self.quant_conv = nn.Conv3d(2 * channels, 2 * channels, 1)
         self.post_quant_conv = nn.Conv2d(channels, channels, 1)
@@ -426,7 +427,9 @@ class MiniMaxH3ImageVAE(nn.Module):
 
     # -- encode -------------------------------------------------------------
 
-    def _tiled(self, x: torch.Tensor, fn, *, latent_in: bool, group: Any = None) -> torch.Tensor:
+    def _tiled(
+        self, x: torch.Tensor, fn, *, latent_in: bool, group: Any = None, rank0_only: bool = False
+    ) -> torch.Tensor | None:
         """Run ``fn`` over the released tile grid and blend the results.
 
         With a process group of several ranks, tiles are assigned round-robin
@@ -443,11 +446,13 @@ class MiniMaxH3ImageVAE(nn.Module):
             for top, tile_h in zip(y_idx, y_len)
             for left, tile_w in zip(x_idx, x_len)
         ]
-        outputs = _run_tiles(tiles, fn, group)
+        outputs = _run_tiles(tiles, fn, group, rank0_only=rank0_only)
+        if outputs is None:
+            return None
         columns = len(x_idx)
         rows = [outputs[row * columns : (row + 1) * columns] for row in range(len(y_idx))]
         if latent_in:
-            return _assemble_tiles(rows, y_overlap, x_overlap)
+            return self.assemble_decoder_tiles(rows, y_overlap, x_overlap)
         return _assemble_tiles(rows, [o // ratio for o in y_overlap], [o // ratio for o in x_overlap])
 
     def _encode_moments(self, x: torch.Tensor) -> torch.Tensor:
@@ -473,6 +478,7 @@ class MiniMaxH3ImageVAE(nn.Module):
         pixels = pixels[:, :, :height, :width].unsqueeze(2)
         if self.encoder_tiling:
             moments = self._tiled(pixels, self._encode_moments, latent_in=False, group=group)
+            assert moments is not None
         else:
             moments = self._encode_moments(pixels)
         moments = moments.to(torch.float32)
@@ -509,17 +515,21 @@ class MiniMaxH3ImageVAE(nn.Module):
                 self._decode_graphs = None
 
     @torch.inference_mode()
-    def decode_latent(self, latent: torch.Tensor, *, group: Any = None, use_cuda_graph: bool = False) -> torch.Tensor:
+    def decode_latent(
+        self, latent: torch.Tensor, *, group: Any = None, use_cuda_graph: bool = False, rank0_only: bool = False
+    ) -> torch.Tensor | None:
         """Normalized ``[B, C, 1, h, w]`` latents to ``[B, 3, 16h, 16w]`` pixels in [0, 1].
 
         ``group`` spreads the tiles over its ranks (every rank returns the full
-        image, decoded from the first rank's latent). ``use_cuda_graph`` replays
+        image, decoded from the first rank's latent). With ``rank0_only``, only
+        the first rank returns pixels. ``use_cuda_graph`` replays
         one captured graph per tile shape; the kernels are those of the eager
         single-tile decode, so the output is unchanged.
         """
         raw = latent.to(device=self.device, dtype=torch.float32)
         raw = raw * self.latents_std.to(raw.device) + self.latents_mean.to(raw.device)
-        if _group_world(group)[0] > 1:
+        world, rank = _group_world(group)
+        if world > 1:
             raw = raw.contiguous()
             dist.broadcast(raw, src=dist.get_global_rank(group, 0), group=group)
         self.prepare_decoder_weights(torch.bfloat16)
@@ -534,8 +544,12 @@ class MiniMaxH3ImageVAE(nn.Module):
             decode_tile = self._decode_graphs
         with torch.autocast(device_type=raw.device.type, dtype=torch.bfloat16):
             if self.decoder_tiling:
-                decoded = self._tiled(raw, decode_tile, latent_in=True, group=group)
+                decoded = self._tiled(raw, decode_tile, latent_in=True, group=group, rank0_only=rank0_only)
+                if decoded is None:
+                    return None
             else:
+                if rank0_only and rank != 0:
+                    return None
                 decoded = decode_tile(raw)
             decoded = decoded.squeeze(2)
             pixels = decoded * self.pixel_std.to(decoded.dtype) + self.pixel_mean.to(decoded.dtype)
@@ -548,11 +562,12 @@ def _group_world(group: Any) -> tuple[int, int]:
     return dist.get_world_size(group), dist.get_rank(group)
 
 
-def _run_tiles(tiles: list[torch.Tensor], fn, group: Any) -> list[torch.Tensor]:
+def _run_tiles(tiles: list[torch.Tensor], fn, group: Any, *, rank0_only: bool = False) -> list[torch.Tensor] | None:
     """``[fn(tile) for tile in tiles]``, with tiles assigned round-robin over ``group``."""
     world, rank = _group_world(group)
     if world == 1 or len(tiles) < world:
-        # Fewer tiles than ranks: every rank runs the whole grid locally.
+        if rank0_only and rank != 0:
+            return None
         return fn.map(tiles) if hasattr(fn, "map") else [fn(tile) for tile in tiles]
     mine = [tiles[index] for index in range(rank, len(tiles), world)]
     local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
@@ -564,6 +579,8 @@ def _run_tiles(tiles: list[torch.Tensor], fn, group: Any) -> list[torch.Tensor]:
     torch.stack(local, out=stacked[: len(local)])
     gathered = stacked.new_empty((world * per_rank, *shape))
     dist.all_gather_into_tensor(gathered, stacked, group=group)
+    if rank0_only and rank != 0:
+        return None
     return [gathered[(index % world) * per_rank + index // world] for index in range(len(tiles))]
 
 

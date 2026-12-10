@@ -360,18 +360,20 @@ def test_uint8_output_path_matches_the_released_float_path():
 
 
 @pytest.mark.parametrize(("world", "count"), [(4, 121), (4, 6), (3, 7), (4, 3)])
-def test_tiles_spread_over_ranks_keep_their_order(monkeypatch, world, count):
+@pytest.mark.parametrize("rank0_only", [False, True])
+def test_tiles_spread_over_ranks_keep_their_order(monkeypatch, world, count, rank0_only):
     tiles = [torch.full((1, 2), float(index)) for index in range(count)]
 
     def fn(tile):
         return tile * 10 + 1
 
     expected = [fn(tile) for tile in tiles]
-    results = []
+    collective_ranks = []
     for rank in range(world):
         monkeypatch.setattr(image_vae, "_group_world", lambda group, rank=rank: (world, rank))
 
         def all_gather(out, inp, group=None):
+            collective_ranks.append(rank)
             # Every rank stacks its round-robin share, padded to the same length.
             per_rank = inp.shape[0]
             for peer in range(world):
@@ -379,10 +381,30 @@ def test_tiles_spread_over_ranks_keep_their_order(monkeypatch, world, count):
                 out[peer * per_rank : peer * per_rank + len(local)] = torch.stack(local)
 
         monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", all_gather)
-        results.append(image_vae._run_tiles(tiles, fn, group=object()))
-    for got in results:
+        got = image_vae._run_tiles(tiles, fn, group=object(), rank0_only=rank0_only)
+        if rank0_only and rank != 0:
+            assert got is None
+            continue
+        assert got is not None
         assert len(got) == count
         assert all(torch.equal(a, b) for a, b in zip(got, expected))
+    assert collective_ranks == (list(range(world)) if count >= world else [])
+
+
+@pytest.mark.parametrize("size", [(448, 816), (128, 640)])
+def test_batched_tile_assembly_preserves_bf16_overlap_rounding(size):
+    from vllm_omni.platforms.npu.models.minimax_h3_image_tiles import assemble_npu_tiles
+
+    _, heights, vertical = image_vae._split_tiles(size[0], 256, 64)
+    _, widths, horizontal = image_vae._split_tiles(size[1], 256, 64)
+    generator = torch.Generator().manual_seed(0)
+    tiles = torch.randn(
+        len(heights), len(widths), 1, 3, 1, heights[0], widths[0], generator=generator, dtype=torch.bfloat16
+    )
+    rows = [list(row.unbind()) for row in tiles.unbind()]
+    expected = image_vae._assemble_tiles(rows, vertical, horizontal)
+
+    assert torch.equal(assemble_npu_tiles(rows, vertical, horizontal), expected)
 
 
 @pytest.mark.parametrize(

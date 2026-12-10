@@ -143,6 +143,12 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     if not isinstance(model, MiniMaxH3ImagePipeline):
         return
     additional = od_config.additional_config or {}
+    rank0_output = additional.get("npu_vae_rank0_output", False)
+    batched_assembly = additional.get("npu_vae_batched_assembly", False)
+    if type(rank0_output) is not bool or type(batched_assembly) is not bool:
+        raise ValueError("npu_vae_rank0_output and npu_vae_batched_assembly must be bools")
+    if rank0_output and od_config.parallel_config.data_parallel_size > 1:
+        raise ValueError("npu_vae_rank0_output requires a single data-parallel replica")
     deterministic = additional.get("npu_deterministic", True)
     if type(deterministic) is not bool:
         raise ValueError("npu_deterministic must be a bool")
@@ -210,6 +216,11 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         _install_dit_graph(model.transformer)
     if text_graph or dit_graph:
         logger.info("MiniMax H3 image NPUGraph enabled for TextEncoder=%s, DiT=%s", text_graph, dit_graph)
+    model._vae_rank0_output = rank0_output
+    if batched_assembly:
+        from vllm_omni.platforms.npu.models.minimax_h3_image_tiles import assemble_npu_tiles
+
+        model.vae.assemble_decoder_tiles = assemble_npu_tiles
     use_graphs = enabled or text_graph or dit_graph
     if deterministic or use_graphs or disable_internal_format or disable_jit_compile:
         original_forward = model.forward

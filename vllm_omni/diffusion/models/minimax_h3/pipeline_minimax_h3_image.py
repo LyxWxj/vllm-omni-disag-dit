@@ -409,6 +409,7 @@ class MiniMaxH3ImagePipeline(
         if type(tile_parallel) is not bool:
             raise ValueError(f"vae_tile_parallel must be a bool, got {tile_parallel!r}")
         self._vae_group = dit_group if dit_world > 1 and tile_parallel else None
+        self._vae_rank0_output = False
         # decode_latent only captures graphs on a cuda-like platform (CUDA,
         # ROCm and MUSA); elsewhere (e.g. XPU) the tiles decode eagerly.
         self._vae_cuda_graph = (
@@ -781,7 +782,14 @@ class MiniMaxH3ImagePipeline(
         if parsed["output_type"] == "latent":
             return DiffusionOutput(output=latent)
         check_request_cancellation()
-        pixels = self.vae.decode_latent(latent, group=self._vae_group, use_cuda_graph=self._vae_cuda_graph)
+        pixels = self.vae.decode_latent(
+            latent,
+            group=self._vae_group,
+            use_cuda_graph=self._vae_cuda_graph,
+            rank0_only=self._vae_rank0_output,
+        )
+        if pixels is None:
+            return DiffusionOutput()
         # Quantize on the device (the same FP32 arithmetic as on the host) so
         # only uint8 bytes cross to the host.
         pixels = minimax_h3_quantize_image(pixels)

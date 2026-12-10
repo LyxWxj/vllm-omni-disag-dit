@@ -61,6 +61,20 @@ Use resident model weights and a single data-parallel replica. The worker logs
 the first capture and replay of each enabled component. After a capture error,
 restart the stage with the affected graph option disabled.
 
+## VAE tile assembly
+
+Set `npu_vae_rank0_output=true` to assemble decoded tiles and prepare the
+image response on rank zero when VAE tile parallelism is enabled. This option
+requires a single data-parallel replica. All ranks participate in HCCL
+all-gather, then the other ranks skip assembly, quantization, and the pixel
+transfer to the host.
+
+Set `npu_vae_batched_assembly=true` to blend runs of BF16 tiles with the
+same overlap and reuse their weights. The assembly keeps the original
+vertical-then-horizontal blend order and BF16 rounding.
+
+Both options default to false and are set through `--additional-config`.
+
 ## VAE options
 
 Pass these options through `--additional-config`:
