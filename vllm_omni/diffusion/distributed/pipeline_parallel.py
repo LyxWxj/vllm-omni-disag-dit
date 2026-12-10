@@ -169,7 +169,10 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
         vae: Any
 
     supports_pp_copy_engine = False
-    _pp_copy_engine: "CopyEngineTransport | None" = None
+    if TYPE_CHECKING:
+        _pp_copy_engine: "CopyEngineTransport | None" = None
+    else:
+        _pp_copy_engine = None
     _pp_copy_engine_max_rows: int
 
     def _pp_intermediate_token_counts(self, kwargs: dict[str, Any]) -> dict[str, int]:

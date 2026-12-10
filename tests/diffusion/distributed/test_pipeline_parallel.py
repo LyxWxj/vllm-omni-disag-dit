@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import sys
 from types import SimpleNamespace
-from typing import Literal
+from typing import Literal, get_type_hints
 
 import pytest
 import torch
@@ -41,6 +41,13 @@ _FOUR_GPU = hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_ca
 
 DeviceKind = Literal["cpu", "cuda"]
 _UNIT_MARKS = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@pytest.mark.cpu
+def test_pp_mixin_annotations_resolve_without_optional_transport_import():
+    get_type_hints(PipelineParallelMixin)
 
 
 @pytest.fixture(autouse=True)
