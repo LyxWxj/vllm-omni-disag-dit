@@ -9,6 +9,7 @@ real multi-GPU NCCL collectives.
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 from typing import Literal
 
@@ -155,6 +156,9 @@ class MockPipelineParallel(PipelineParallelMixin, CFGParallelMixin):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(["hidden_states"], dim)
         self.scheduler = SimpleScheduler()
 
+    def _pp_intermediate_token_counts(self, kwargs: dict) -> dict[str, int]:
+        return {"hidden_states": kwargs["x"].shape[0]}
+
     def predict_noise(self, x=None, intermediate_tensors=None, **_kwargs) -> torch.Tensor | IntermediateTensors:
         """Layer-split forward pass.
 
@@ -174,6 +178,45 @@ class MockPipelineParallel(PipelineParallelMixin, CFGParallelMixin):
         if not pp_group.is_last_rank:
             return IntermediateTensors({"hidden_states": x})
         return x
+
+
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@pytest.mark.cpu
+@pytest.mark.parametrize("is_first_rank", [False, True])
+def test_copy_engine_allocation_failure_reaches_every_rank(monkeypatch, is_first_rank):
+    class _Transport:
+        pass
+
+    def fail_transport(*args):
+        pytest.fail("transport construction must follow allocation consensus")
+
+    monkeypatch.setitem(
+        sys.modules, "vllm.distributed.pp_transport", SimpleNamespace(create_pp_transport=fail_transport)
+    )
+    monkeypatch.setitem(
+        sys.modules, "vllm.distributed.pp_transport.copy_engine", SimpleNamespace(CopyEngineTransport=_Transport)
+    )
+    monkeypatch.setenv("VLLM_PP_TRANSPORT", "copy_engine")
+
+    def fail_allocation(*args):
+        raise torch.OutOfMemoryError("receiver buffers exhausted")
+
+    def gather_errors(errors, local_error, group):
+        assert (local_error is None) == is_first_rank
+        errors[:] = [None, "OutOfMemoryError('receiver buffers exhausted')"]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_errors)
+    pipeline = object.__new__(MockPipelineParallel)
+    pipeline.transformer = SimpleNamespace(make_empty_intermediate_tensors=fail_allocation)
+    pp_group = SimpleNamespace(is_first_rank=is_first_rank, world_size=2, device="cpu", cpu_group=object())
+    context = ForwardContext(
+        vllm_config=SimpleNamespace(),
+        omni_diffusion_config=SimpleNamespace(dtype=torch.float32, max_num_batched_tokens=32),
+    )
+    with override_forward_context(context), pytest.raises(RuntimeError, match="receiver buffers exhausted"):
+        pipeline._get_pp_copy_engine(pp_group)
+    assert pipeline._pp_copy_engine is None
 
 
 @pytest.mark.core_model
@@ -700,11 +743,24 @@ def predict_noise_worker(
     )
     pipeline.transformer = SimpleNamespace(make_empty_intermediate_tensors=pipeline.make_empty_intermediate_tensors)
     context = ForwardContext(
-        vllm_config=SimpleNamespace(),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=1, prefill_context_parallel_size=1)
+        ),
         omni_diffusion_config=SimpleNamespace(dtype=dtype, max_num_batched_tokens=32),
     )
 
     with torch.inference_mode(), override_forward_context(context):
+        if test_config.get("check_over_limit"):
+            assert negative_kwargs is not None
+            oversized_negative = {"x": negative_kwargs["x"].repeat(17, 1)}
+            with pytest.raises(ValueError, match="34 rows, exceeding max_num_batched_tokens=32"):
+                pipeline.predict_noise_maybe_with_cfg(
+                    do_true_cfg=True,
+                    true_cfg_scale=test_config["cfg_scale"],
+                    positive_kwargs=positive_kwargs,
+                    negative_kwargs=oversized_negative,
+                    cfg_normalize=False,
+                )
         noise_pred = pipeline.predict_noise_maybe_with_cfg(
             do_true_cfg=do_true_cfg,
             true_cfg_scale=test_config["cfg_scale"],
@@ -738,6 +794,7 @@ def _run_predict_noise(
     atol: float,
     device_kind: DeviceKind,
     init_method: str,
+    check_over_limit: bool = False,
 ) -> None:
     test_config = {
         "num_layers": num_layers,
@@ -746,6 +803,7 @@ def _run_predict_noise(
         "cfg_scale": 7.5,
         "model_seed": 42,
         "input_seed": input_seed,
+        "check_over_limit": check_over_limit,
     }
 
     baseline_out = compute_single_gpu_baseline(test_config, dtype, do_true_cfg, device_kind)
@@ -914,6 +972,7 @@ def test_copy_engine_predict_noise_parity(monkeypatch, do_true_cfg):
         atol=1e-4,
         device_kind="cuda",
         init_method=get_file_store_init_method(),
+        check_over_limit=do_true_cfg,
     )
 
 

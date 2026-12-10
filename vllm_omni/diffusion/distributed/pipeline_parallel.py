@@ -172,6 +172,9 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
     _pp_copy_engine: "CopyEngineTransport | None" = None
     _pp_copy_engine_max_rows: int
 
+    def _pp_intermediate_token_counts(self, kwargs: dict[str, Any]) -> dict[str, int]:
+        raise NotImplementedError
+
     def _get_pp_copy_engine(self, pp_group: "PipelineGroupCoordinator") -> "CopyEngineTransport | None":
         if self._pp_copy_engine is not None or environ.get("VLLM_PP_TRANSPORT") != "copy_engine":
             return self._pp_copy_engine
@@ -191,15 +194,26 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
         assert config is not None and ctx.vllm_config is not None
         if not self.supports_pp_copy_engine:
             raise ValueError(f"{type(self).__name__} does not support CopyEngineTransport for diffusion PP")
-        if config.max_num_batched_tokens is None:
-            raise ValueError("CopyEngineTransport requires max_num_batched_tokens for diffusion PP buffers")
+        if config.max_num_batched_tokens is None or config.max_num_batched_tokens <= 0:
+            raise ValueError("CopyEngineTransport requires positive max_num_batched_tokens for diffusion PP buffers")
 
         persistent = None
-        if not pp_group.is_first_rank:
-            transformer = self.transformer
-            persistent = transformer.make_empty_intermediate_tensors(
-                config.max_num_batched_tokens, config.dtype, pp_group.device
-            )
+        allocation_error = None
+        try:
+            if not pp_group.is_first_rank:
+                persistent = self.transformer.make_empty_intermediate_tensors(
+                    config.max_num_batched_tokens, config.dtype, pp_group.device
+                )
+        except Exception as exc:
+            allocation_error = exc
+        errors: list[str | None] = [None] * pp_group.world_size
+        torch.distributed.all_gather_object(
+            errors,
+            None if allocation_error is None else repr(allocation_error),
+            group=pp_group.cpu_group,
+        )
+        if any(errors):
+            raise RuntimeError(f"Failed to allocate PP intermediate buffers: {errors}") from allocation_error
         transport = create_pp_transport(ctx.vllm_config, persistent)
         assert isinstance(transport, CopyEngineTransport)
         self._pp_copy_engine = transport
@@ -283,32 +297,24 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
         kwargs: dict[str, Any] | None,
         pp_group: "PipelineGroupCoordinator",
         transport: "CopyEngineTransport | None",
+        intermediate: IntermediateTensors | None,
     ) -> Any:
-        intermediate = None
-        if not pp_group.is_first_rank:
-            if transport is None:
-                intermediate = AsyncIntermediateTensors(*pp_group.irecv_tensor_dict())
-            else:
-                intermediate = transport.recv(pp_group)
-                # A cached forward may skip reading its input. Queue the buffer
-                # release even in that case so the next send can make progress.
+        """Consume one branch and release its receive buffer before reuse."""
+        if transport is not None and not pp_group.is_first_rank:
+            intermediate = transport.recv(pp_group)
+        try:
+            result = self._predict_noise_for_cfg_branch(
+                branch, None if kwargs is None else {**kwargs, "intermediate_tensors": intermediate}
+            )
+        finally:
+            if transport is not None and intermediate is not None:
                 _ = intermediate.tensors
-        result = self._predict_noise_for_cfg_branch(
-            branch, None if kwargs is None else {**kwargs, "intermediate_tensors": intermediate}
-        )
         if pp_group.is_last_rank:
             return result
 
         assert isinstance(result, IntermediateTensors)
         if transport is not None:
-            # A buffer row is one token. This keeps the layout independent of batch and sequence lengths.
             tensors = {key: tensor.reshape(-1, tensor.shape[-1]) for key, tensor in result.tensors.items()}
-            for key, tensor in tensors.items():
-                if tensor.shape[0] > self._pp_copy_engine_max_rows:
-                    raise ValueError(
-                        f"PP tensor {key!r} has {tensor.shape[0]} rows, exceeding "
-                        f"max_num_batched_tokens={self._pp_copy_engine_max_rows}"
-                    )
             transport.send(tensors, pp_group)
         else:
             if self._step_pp_async:
@@ -383,6 +389,18 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
         pp_group = get_pp_group()
         transport = self._get_pp_copy_engine(pp_group)
 
+        if transport is not None:
+            # Every rank checks both branches before any PP receive or CFG collective.
+            for branch_kwargs in (positive_kwargs, negative_kwargs if do_true_cfg else None):
+                if branch_kwargs is None:
+                    continue
+                for key, count in self._pp_intermediate_token_counts(branch_kwargs).items():
+                    if count > self._pp_copy_engine_max_rows:
+                        raise ValueError(
+                            f"PP tensor {key!r} has {count} rows, exceeding "
+                            f"max_num_batched_tokens={self._pp_copy_engine_max_rows}"
+                        )
+
         cfg_parallel_ready = do_true_cfg and get_classifier_free_guidance_world_size() > 1
         if cfg_parallel_ready:
             # Each PP pipeline carries exactly one CFG branch determined by cfg_rank.
@@ -396,8 +414,13 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
             if do_true_cfg:
                 all_branches.append(("negative", negative_kwargs))
 
-        # Consume each branch before the next receive can overwrite the persistent buffers.
-        noise_preds = [self._forward_pp_branch(branch, kwargs, pp_group, transport) for branch, kwargs in all_branches]
+        intermediates: list[IntermediateTensors | None] = [None] * len(all_branches)
+        if transport is None and not pp_group.is_first_rank:
+            intermediates = [AsyncIntermediateTensors(*pp_group.irecv_tensor_dict()) for _ in all_branches]
+        noise_preds = [
+            self._forward_pp_branch(branch, kwargs, pp_group, transport, intermediate)
+            for (branch, kwargs), intermediate in zip(all_branches, intermediates)
+        ]
         if not pp_group.is_last_rank:
             return None
 

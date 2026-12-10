@@ -881,6 +881,15 @@ class QwenImagePipeline(
 
         return state
 
+    def _pp_intermediate_token_counts(self, kwargs: dict[str, Any]) -> dict[str, int]:
+        image = kwargs["hidden_states"]
+        text = kwargs["encoder_hidden_states"]
+        if isinstance(image, list):
+            image_rows = sum(sample.shape[0] * sample.shape[1] for sample in image)
+        else:
+            image_rows = image.shape[0] * math.ceil(image.shape[1] / self.parallel_config.sequence_parallel_size)
+        return {"hidden_states": image_rows, "encoder_hidden_states": text.shape[0] * text.shape[1]}
+
     def _build_denoise_kwargs(
         self,
         latents: torch.Tensor | list[torch.Tensor],
