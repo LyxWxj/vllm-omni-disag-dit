@@ -8,7 +8,12 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_marks, hardware_test
-from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch
+from vllm_omni.diffusion.models.minimax_h3.denoise_loop import (
+    MINIMAX_H3_AUDIO_ROW_WIDTH,
+    MINIMAX_H3_VIDEO_ROW_WIDTH,
+    MiniMaxH3DenoiseBranch,
+)
+from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from vllm_omni.diffusion.models.minimax_h3.sampling import MiniMaxH3Model, _assign_rows
 from vllm_omni.diffusion.models.minimax_h3.scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 from vllm_omni.diffusion.sampler import SamplingState
@@ -50,6 +55,39 @@ def _branch(device: str) -> MiniMaxH3DenoiseBranch:
         token_tags=torch.zeros(seq_len, dtype=torch.long),
         device=torch.device(device),
     )
+
+
+@pytest.mark.cpu
+def test_4k_text_to_image_timesteps_with_no_reference_or_audio() -> None:
+    latent_size = 4096 // 16
+    target_rows = (latent_size // 2) ** 2
+    text_len = 128
+    seq_len = text_len + target_rows + 16
+    packed = minimax_h3_packed_sequence_ref2va_blocks(
+        text_len=text_len,
+        latent_t=1,
+        latent_h=latent_size,
+        latent_w=latent_size,
+        audio_t=0,
+        ref_blocks=[],
+        seq_len=seq_len,
+    )
+    branch = MiniMaxH3DenoiseBranch(
+        packed=packed,
+        text_embeddings=torch.zeros(text_len, 8),
+        token_tags=packed["token_tags"],
+        device=torch.device("cpu"),
+    )
+    kwargs = branch.forward_kwargs(
+        video_rows=torch.zeros(target_rows, MINIMAX_H3_VIDEO_ROW_WIDTH),
+        audio_rows=torch.empty(0, MINIMAX_H3_AUDIO_ROW_WIDTH),
+        t_video=0.25,
+        t_audio=0.5,
+        imgvid_cond_timestep=0.999,
+        audio_ref_cond_timestep=1.0,
+    )
+    assert torch.equal(kwargs["unique_timesteps"], torch.tensor([0.25]))
+    assert torch.equal(kwargs["inverse_indices"], torch.zeros(seq_len, dtype=torch.long))
 
 
 @pytest.mark.parametrize("device", _devices())
