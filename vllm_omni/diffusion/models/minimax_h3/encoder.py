@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import itertools
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -1123,6 +1123,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     stub that never runs the forward.
     """
 
+    text_graph: Callable[[torch.Tensor], torch.Tensor] | None = None
     quant_config: QuantizationConfig | None = None
     # cuDNN SDPA picks its execution plan per process, so a request can encode
     # to slightly different states after a restart. Disabling it uses PyTorch's
@@ -1353,6 +1354,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         video_grid_thw: torch.Tensor | None = None,
     ) -> torch.Tensor:
         device = self.device_target
+        if self.text_graph is not None and pixel_values is None and pixel_values_videos is None:
+            ids = input_ids.to("cpu", torch.long)[None]
+            if not ((ids == self.image_token_id) | (ids == self.video_token_id)).any():
+                return self.text_graph(ids.to(device))
+
         ids = input_ids.to(device, torch.long)[None]
         attention_mask = torch.ones_like(ids)
         mm_types = torch.zeros_like(ids, dtype=torch.int32)
@@ -1471,7 +1477,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
+        output_on_cpu: bool = True,
     ) -> torch.Tensor:
+        """Encode one prompt, optionally keeping its hidden states on the device."""
         if not self.is_loaded:
             raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
         if input_ids.ndim != 1:
@@ -1493,7 +1501,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
             )
-            return hidden.cpu()
+            return hidden.cpu() if output_on_cpu else hidden
         finally:
             torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
 
@@ -1505,6 +1513,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
+        output_on_cpu: bool = True,
     ) -> torch.Tensor:
         """Hook-compatible entry point for model-level CPU offloading."""
         kwargs = {
@@ -1516,7 +1525,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
             )
-        return self.encode_ids(input_ids, **kwargs)
+        return self.encode_ids(input_ids, output_on_cpu=output_on_cpu, **kwargs)
 
 
 __all__ = ["MiniMaxH3Qwen3VLEncoder"]

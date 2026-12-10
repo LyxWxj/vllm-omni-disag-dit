@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""NPU H3 image VAE graphs with scoped runtime settings and opt-in batching."""
+"""NPU graph capture for MiniMax H3 image inference."""
 
 from __future__ import annotations
 
@@ -17,7 +17,10 @@ from vllm.logger import init_logger
 from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.attention.backends.abstract import VideoTokenLayout
     from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
     from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 
 
@@ -47,6 +50,87 @@ def _npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile:
         yield
 
 
+def _graph_runtime_refusal() -> str | None:
+    if os.environ.get("TASK_QUEUE_ENABLE") == "2":
+        return "TASK_QUEUE_ENABLE=2; set TASK_QUEUE_ENABLE=1 or 0 before starting the worker"
+    if os.environ.get("ASCEND_LAUNCH_BLOCKING") == "1":
+        return "ASCEND_LAUNCH_BLOCKING=1; unset it or set it to 0 before starting the worker"
+    if not NPUExactGraphRunner.is_supported():
+        return "missing NPUGraph support"
+    return None
+
+
+def _install_text_encoder_graph(encoder: MiniMaxH3Qwen3VLEncoder) -> None:
+    from vllm_omni.diffusion.models.taomate_h3.text_encode import GraphSafeTextEncode
+
+    if not encoder.is_loaded:
+        return
+    text_encode = GraphSafeTextEncode(encoder)
+    runner = NPUExactGraphRunner(
+        max_graphs=8,
+        component_name="MiniMax H3 image TextEncoder",
+        disable_config_hint="set npu_text_encoder_graph=false",
+    )
+
+    def compute(ids: torch.Tensor) -> tuple[torch.Tensor]:
+        return (text_encode(input_ids=ids),)
+
+    def encode(ids: torch.Tensor) -> torch.Tensor:
+        return runner.run("encode", (ids,), (), compute)[0]
+
+    encoder.text_graph = encode
+
+
+def _install_dit_graph(transformer: MiniMaxH3DiTModel) -> None:
+    runner = NPUExactGraphRunner(
+        max_graphs=2,
+        component_name="MiniMax H3 image DiT",
+        disable_config_hint="set npu_dit_graph=false",
+    )
+
+    def run_blocks(
+        hidden: torch.Tensor,
+        t_emb: torch.Tensor,
+        combined_indices: torch.Tensor,
+        rope_table: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        packed_total: int,
+        video_layout: VideoTokenLayout | None,
+        vsa_prefix_segments: tuple[int, ...],
+    ) -> torch.Tensor:
+        # Cache lookup and host staging must run eagerly. Pass each step's
+        # modulation tensors as mutable graph inputs so all PDD steps share
+        # the same block graph. The step-specific output head runs afterwards.
+        params = torch.stack([block.adaln_proj.project(t_emb) for block in transformer.blocks])
+
+        def compute(
+            states: torch.Tensor,
+            indices: torch.Tensor,
+            rope: torch.Tensor,
+            bounds: torch.Tensor,
+            modulations: torch.Tensor,
+        ) -> tuple[torch.Tensor]:
+            for index, block in enumerate(transformer.blocks):
+                states = block(
+                    states,
+                    combined_indices=indices,
+                    rope_table=rope,
+                    cu_seqlens=bounds,
+                    max_seqlen=max_seqlen,
+                    packed_total=packed_total,
+                    video_layout=video_layout,
+                    vsa_prefix_segments=vsa_prefix_segments,
+                    adaln_params=modulations[index],
+                )
+            return (states,)
+
+        constants = (max_seqlen, packed_total, video_layout, vsa_prefix_segments)
+        return runner.run("blocks", (hidden, combined_indices, rope_table, cu_seqlens, params), constants, compute)[0]
+
+    transformer._block_graph = run_blocks
+
+
 def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
     """Validate H3 graph admission and install forward-scoped runtime controls.
 
@@ -72,19 +156,34 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     if type(disable_jit_compile) is not bool:
         raise ValueError("npu_disable_jit_compile must be a bool")
     enabled = enabled and not od_config.enforce_eager and od_config.enable_cuda_graph_decode
-    if enabled:
-        reason = None
-        if os.environ.get("TASK_QUEUE_ENABLE") == "2":
-            reason = "TASK_QUEUE_ENABLE=2; set TASK_QUEUE_ENABLE=1 or 0 before starting the worker"
-        elif os.environ.get("ASCEND_LAUNCH_BLOCKING") == "1":
-            reason = "ASCEND_LAUNCH_BLOCKING=1; unset it or set it to 0 before starting the worker"
-        elif not NPUExactGraphRunner.is_supported():
-            reason = "missing NPUGraph support"
-        if reason is not None:
-            if additional.get("npu_vae_tile_graph") is True:
-                raise ValueError(f"npu_vae_tile_graph cannot be enabled: {reason}; or set npu_vae_tile_graph=false")
+    text_graph = additional.get("npu_text_encoder_graph", False)
+    dit_graph = additional.get("npu_dit_graph", False)
+    if type(text_graph) is not bool or type(dit_graph) is not bool:
+        raise ValueError("npu_text_encoder_graph and npu_dit_graph must be bools")
+    if enabled or text_graph or dit_graph:
+        reason = _graph_runtime_refusal()
+        if reason and (text_graph or dit_graph or additional.get("npu_vae_tile_graph") is True):
+            raise ValueError(f"MiniMax H3 image graph capture cannot be enabled: {reason}")
+        if reason:
             logger.warning("MiniMax H3 image VAE graphs disabled: %s. Using native VAE execution.", reason)
             enabled = False
+    if text_graph or dit_graph:
+        from vllm_omni.diffusion.graph import _refusal
+
+        reason = _refusal(od_config)
+        if reason is None and (od_config.lora_path or od_config.weight_transfer_config is not None):
+            reason = "weight updates can change captured parameters"
+        if reason is None and od_config.enable_sleep_mode:
+            reason = "sleep mode can release captured weights"
+        parallel = od_config.parallel_config
+        if (
+            reason is None
+            and dit_graph
+            and (parallel.ring_degree > 1 or parallel.allgather_degree > 1 or parallel.ulysses_mode != "strict")
+        ):
+            reason = "DiT graph capture requires strict Ulysses or no sequence parallelism"
+        if reason:
+            raise ValueError(f"MiniMax H3 image TextEncoder or DiT graph capture cannot be enabled: {reason}")
 
     # Finish validation before installing any wrapper or changing runtime state.
     encoder_precision = additional.get("npu_vae_encoder_precision", "fp32")
@@ -105,7 +204,14 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if batch_size > 1 and stream_count > 1:
             raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
 
-    if deterministic or enabled or disable_internal_format or disable_jit_compile:
+    if text_graph:
+        _install_text_encoder_graph(model.text_encoder)
+    if dit_graph:
+        _install_dit_graph(model.transformer)
+    if text_graph or dit_graph:
+        logger.info("MiniMax H3 image NPUGraph enabled for TextEncoder=%s, DiT=%s", text_graph, dit_graph)
+    use_graphs = enabled or text_graph or dit_graph
+    if deterministic or use_graphs or disable_internal_format or disable_jit_compile:
         original_forward = model.forward
 
         def runtime_forward(module: nn.Module, request: DiffusionRequestBatch) -> DiffusionOutput:
@@ -118,8 +224,8 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                     restore.callback(torch.use_deterministic_algorithms, previous, warn_only=warn_only)
                     torch.use_deterministic_algorithms(True)
                 with _npu_runtime_settings(
-                    disable_internal_format=enabled or disable_internal_format,
-                    disable_jit_compile=enabled or disable_jit_compile,
+                    disable_internal_format=use_graphs or disable_internal_format,
+                    disable_jit_compile=use_graphs or disable_jit_compile,
                 ):
                     return original_forward(request)
 

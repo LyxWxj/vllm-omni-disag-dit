@@ -740,15 +740,20 @@ class MiniMaxH3AdalnProj(nn.Module):
         # norms, attention projections and MLP remain eligible for compilation.
         return self._project(t_emb)
 
-    def forward(self, t_emb: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        """t_emb: [M, t_dim] -> expand_ratio tensors of [M*modality_num, H]."""
+    def project(self, t_emb: torch.Tensor) -> torch.Tensor:
         use_cache_boundary = self._adaln_cache is not None and (
             self._adaln_cache.max_bytes > 0 or self._offload_weights
         )
-        x = self._project_cached(t_emb) if use_cache_boundary else self._project(t_emb)
-        m = x.shape[0]
-        x = x.view(m * self.modality_num, self.expand_ratio * self.hidden_size)
-        return tuple(x.chunk(self.expand_ratio, dim=-1))
+        return self._project_cached(t_emb) if use_cache_boundary else self._project(t_emb)
+
+    def split(self, params: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        rows = params.shape[0] * self.modality_num
+        params = params.view(rows, self.expand_ratio * self.hidden_size)
+        return params.chunk(self.expand_ratio, dim=-1)
+
+    def forward(self, t_emb: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """t_emb: [M, t_dim] -> expand_ratio tensors of [M*modality_num, H]."""
+        return self.split(self.project(t_emb))
 
 
 class MiniMaxH3DiTBlock(nn.Module):
@@ -801,7 +806,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         self,
         x: torch.Tensor,
         *,
-        t_emb: torch.Tensor,
+        t_emb: torch.Tensor | None = None,
         combined_indices: torch.Tensor,
         rope_table: torch.Tensor,
         cu_seqlens: torch.Tensor,
@@ -814,6 +819,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         reference_kv_state: MiniMaxH3ReferenceKVTier2State | None = None,
         reference_kv_compact: bool = False,
         vdn_window: VDNLayout | None = None,
+        adaln_params: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -822,6 +828,11 @@ class MiniMaxH3DiTBlock(nn.Module):
         norm1 -> scale/shift -> attention -> gated residual, followed by
         norm2 -> scale/shift -> MLP -> gated residual.
         """
+        if adaln_params is None:
+            assert t_emb is not None
+            modulation = self.adaln_proj(t_emb)
+        else:
+            modulation = self.adaln_proj.split(adaln_params)
         (
             shift_msa,
             scale_msa,
@@ -829,7 +840,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             shift_mlp,
             scale_mlp,
             gate_mlp,
-        ) = self.adaln_proj(t_emb)
+        ) = modulation
 
         residual = x
         h = rms_norm_indexed_scale_shift(

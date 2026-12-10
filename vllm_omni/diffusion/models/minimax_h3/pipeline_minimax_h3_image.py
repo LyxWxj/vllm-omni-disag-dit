@@ -37,6 +37,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from PIL import Image, ImageOps
 from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
@@ -67,13 +68,13 @@ from .denoise_loop import (
     MINIMAX_H3_IMGVID_COND_TIMESTEP,
     MiniMaxH3DenoiseBranch,
 )
-from .encoder import MiniMaxH3Qwen3VLEncoder
+from .encoder import MINIMAX_H3_QWEN3VL_HIDDEN_DIM, MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
 from .image_vae import MiniMaxH3ImageVAE
 from .minimax_h3_transformer import MiniMaxH3DiTModel
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
-from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
+from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _dit_rank_world
 
 logger = init_logger(__name__)
 
@@ -631,7 +632,7 @@ class MiniMaxH3ImagePipeline(
         return minimax_h3_patchify_video_latent(noise.cpu(), patch_size=list(_PATCH))
 
     def _encode_text(self, prompt: str, references: list[Image.Image]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Layer-50 Qwen states of the positive presentation, on every DiT rank."""
+        """Return device-resident layer-50 Qwen states and CPU token tags."""
         vision: dict[str, torch.Tensor] = {}
         counts: list[int] = []
         if references:
@@ -644,16 +645,24 @@ class MiniMaxH3ImagePipeline(
         hidden = None
         if self._dit_rank < self.text_encoder_tp_size:
             if getattr(self, "_model_cpu_offload_modules", None):
-                hidden = self.text_encoder(ids, **vision)
+                hidden = self.text_encoder(ids, output_on_cpu=False, **vision)
             elif self._uses_manual_component_offload(self.text_encoder):
                 with self._component_on_device(self.text_encoder):
-                    hidden = self.text_encoder.encode_ids(ids, **vision)
+                    hidden = self.text_encoder.encode_ids(ids, output_on_cpu=False, **vision)
             else:
                 self.text_encoder.load_to_device()
-                hidden = self.text_encoder.encode_ids(ids, **vision)
+                hidden = self.text_encoder.encode_ids(ids, output_on_cpu=False, **vision)
             hidden = hidden[:text_len]
-        hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
-        return hidden.cpu(), tags
+        # Every rank already has the unpadded token count from the presentation.
+        if hidden is None:
+            hidden = torch.empty((text_len, MINIMAX_H3_QWEN3VL_HIDDEN_DIM), dtype=torch.bfloat16, device=self.device)
+        group, _, world_size = _dit_rank_world()
+        if world_size > 1:
+            # DLO uses no_grad, but the encoder returns an inference tensor.
+            with torch.inference_mode():
+                hidden = hidden.contiguous()
+                dist.broadcast(hidden, src=0, group=group)
+        return hidden, tags
 
     def _encode_references(
         self, references: list[Image.Image], grids: list[tuple[int, int]], generator: torch.Generator
@@ -677,6 +686,7 @@ class MiniMaxH3ImagePipeline(
         latent_h: int,
         latent_w: int,
         num_steps: int,
+        use_block_graph: bool = False,
     ) -> torch.Tensor:
         text_len = int(hidden.shape[0])
         blocks = [{"kind": "image", "latent_h": h, "latent_w": w} for h, w in grids]
@@ -718,6 +728,8 @@ class MiniMaxH3ImagePipeline(
                 # writes only them, so the anchor rows need neither re-copying
                 # nor a zeroed velocity.
                 kwargs["skip_mask_out_condition"] = True
+                if use_block_graph and not grids:
+                    kwargs["use_block_graph"] = True
                 velocity, _ = self.transformer(pdd_step=step, **kwargs)
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])
                 progress_bar.update()
@@ -761,6 +773,7 @@ class MiniMaxH3ImagePipeline(
                 latent_h=latent_h,
                 latent_w=latent_w,
                 num_steps=parsed["steps"],
+                use_block_graph=not request.sampling_params.lora_request and not request.is_dummy_run(),
             )
         latent = minimax_h3_unpatchify_video_tokens(
             target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH

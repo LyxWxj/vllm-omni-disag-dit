@@ -34,6 +34,33 @@ To keep AdaLN weights resident, pass
 does not disable the projection cache. Explicitly enabling it with quantization,
 DiT offload or HSDP remains an error.
 
+## TextEncoder and DiT graphs
+
+For single-request text-to-image serving, you can enable each component
+independently through `--additional-config`:
+
+```bash
+--diffusion-attention-backend TORCH_SDPA \
+--additional-config '{"npu_text_encoder_graph":true,"npu_dit_graph":true}'
+```
+
+Both options default to false. The TextEncoder captures token embedding and
+the Qwen3-VL language model by token count. The DiT captures its transformer
+blocks by packed sequence geometry. The six denoising steps reuse the same
+graph for a given geometry. AdaLN projections use the existing eager cache and
+supply each step's modulation tensors to the graph. The PDD output head and
+Euler update run outside capture.
+
+The TextEncoder holds up to eight graphs per worker. The DiT holds up to two.
+A new shape runs eagerly after its cache reaches capacity. Reference-image
+requests use eager TextEncoder and DiT execution.
+
+The four-device development configuration uses TextEncoder TP4 and DiT
+Ulysses×4. DiT graph capture requires strict Ulysses or no sequence parallelism.
+Use resident model weights and a single data-parallel replica. The worker logs
+the first capture and replay of each enabled component. After a capture error,
+restart the stage with the affected graph option disabled.
+
 ## VAE options
 
 Pass these options through `--additional-config`:

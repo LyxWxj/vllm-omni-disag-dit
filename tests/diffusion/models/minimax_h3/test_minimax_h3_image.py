@@ -475,9 +475,10 @@ class _RecordingEncoder:
     def offload_to_cpu(self):
         self.calls.append("offload")
 
-    def encode_ids(self, ids, **vision):
+    def encode_ids(self, ids, *, output_on_cpu, **vision):
+        assert not output_on_cpu
         self.calls.append("encode")
-        return torch.zeros(ids.shape[0], 4, dtype=torch.bfloat16)
+        return torch.zeros(ids.shape[0], 4, dtype=torch.bfloat16, device="meta")
 
 
 @pytest.mark.parametrize("offloaded", [True, False])
@@ -488,16 +489,17 @@ def test_offloaded_text_encoder_is_released_after_the_encode(monkeypatch, offloa
     pipe.tokenizer = None
     pipe._dit_rank = 0
     pipe.text_encoder_tp_size = 1
-    pipe.device = torch.device("cpu")
+    pipe.device = torch.device("meta")
     monkeypatch.setattr(
         h3i, "minimax_h3_image_presentation", lambda *a, **k: (torch.zeros(5, dtype=torch.long), torch.zeros(5), 3)
     )
-    monkeypatch.setattr(h3i, "_broadcast_tensor", lambda tensor, **k: tensor)
     monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_uses_manual_component_offload", lambda self, c: offloaded)
 
-    hidden, _ = pipe._encode_text("a prompt", [])
+    hidden, tags = pipe._encode_text("a prompt", [])
 
     assert hidden.shape == (3, 4)
+    assert hidden.device == pipe.device
+    assert tags.device.type == "cpu"
     assert pipe.text_encoder.calls == (["load", "encode", "offload"] if offloaded else ["load", "encode"])
 
 

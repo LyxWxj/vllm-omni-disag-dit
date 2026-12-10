@@ -236,6 +236,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "update_audio_mask",
         "token_tags",
         "skip_mask_out_condition",
+        "use_block_graph",
         "prompt_embeds",
         "img_pos_info",
         "audio_pos_info",
@@ -1604,24 +1605,38 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.prepare(t_emb)
 
-        for block_index, block in enumerate(self.blocks):
-            hidden = block(
+        block_graph = getattr(self, "_block_graph", None)
+        if block_graph is not None and kwargs.get("use_block_graph", False):
+            hidden = block_graph(
                 hidden,
-                t_emb=t_emb,
-                combined_indices=block_combined,
-                rope_table=block_rope,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=block_max_seqlen,
-                packed_total=block_packed_total,
-                num_requests=num_requests,
-                video_layout=block_video_layout,
-                vsa_prefix_segments=(() if compact_reference else vsa_prefix_segments),
-                reference_kv_state=reference_kv_state,
-                reference_kv_compact=compact_reference,
-                vdn_window=vdn_window,
+                t_emb,
+                block_combined,
+                block_rope,
+                cu_seqlens,
+                block_max_seqlen,
+                block_packed_total,
+                block_video_layout,
+                vsa_prefix_segments,
             )
-            if block_index in hints:
-                hidden = hidden + hints.pop(block_index) * control_scale
+        else:
+            for block_index, block in enumerate(self.blocks):
+                hidden = block(
+                    hidden,
+                    t_emb=t_emb,
+                    combined_indices=block_combined,
+                    rope_table=block_rope,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=block_max_seqlen,
+                    packed_total=block_packed_total,
+                    num_requests=num_requests,
+                    video_layout=block_video_layout,
+                    vsa_prefix_segments=(() if compact_reference else vsa_prefix_segments),
+                    reference_kv_state=reference_kv_state,
+                    reference_kv_compact=compact_reference,
+                    vdn_window=vdn_window,
+                )
+                if block_index in hints:
+                    hidden = hidden + hints.pop(block_index) * control_scale
         if local_len == seq_len:
             hidden = self.sp_gather(hidden)
             final_inverse_indices = (
