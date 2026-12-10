@@ -359,6 +359,15 @@ class GroupCoordinator:
 
         return None
 
+    def isend_object(self, obj: Any, dst: int) -> _PendingSend:
+        """Send metadata asynchronously and retain its buffers until completion."""
+        assert 0 <= dst < self.world_size and dst != self.rank_in_group
+        payload = torch.frombuffer(pickle.dumps(obj), dtype=torch.uint8)
+        size = torch.tensor([payload.numel()], dtype=torch.long, device="cpu")
+        buffers = (size, payload)
+        works = [torch.distributed.isend(t, dst=self.ranks[dst], group=self.cpu_group) for t in buffers]
+        return _PendingSend(works, buffers)
+
     def recv_object(self, src: int) -> Any:
         """Receive the input object list from the source rank."""
         """NOTE: `src` is the local rank of the source rank."""
@@ -483,17 +492,10 @@ class GroupCoordinator:
 
         metadata_list, tensor_list = _split_tensor_dict(tensor_dict)
         handles: list[Any] = []
-        buffers: list[torch.Tensor] = []
+        metadata_work = None
         if nonblocking_metadata:
-            metadata_tensor = torch.frombuffer(pickle.dumps(metadata_list), dtype=torch.uint8)
-            size_tensor = torch.tensor([metadata_tensor.numel()], dtype=torch.long, device="cpu")
-            handles.extend(
-                [
-                    torch.distributed.isend(size_tensor, dst=self.ranks[dst], group=self.cpu_group),
-                    torch.distributed.isend(metadata_tensor, dst=self.ranks[dst], group=self.cpu_group),
-                ]
-            )
-            buffers.extend([size_tensor, metadata_tensor])
+            metadata_work = self.isend_object(metadata_list, dst)
+            handles.append(metadata_work)
         else:
             self.send_object(metadata_list, dst=dst)
 
@@ -506,7 +508,7 @@ class GroupCoordinator:
                 # Keep allocator from reusing this device buffer before the async send finishes.
                 tensor.record_stream(torch.accelerator.current_stream(tensor.device))
             handles.append(handle)
-        return [_PendingSend(handles, tuple(buffers))] if nonblocking_metadata else handles
+        return [_PendingSend(handles, ())] if metadata_work is not None else handles
 
     def isend_tensor(
         self,

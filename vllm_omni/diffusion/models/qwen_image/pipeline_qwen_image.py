@@ -288,6 +288,7 @@ class QwenImagePipeline(
     # step via ragged latents, so the scheduler may relax height/width out of
     # the batch key when MixFusion is enabled.
     supports_mixfusion: ClassVar[bool] = True
+    supports_pp_copy_engine = True
 
     supports_weight_reload: ClassVar[bool] = True
 

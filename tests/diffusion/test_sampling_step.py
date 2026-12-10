@@ -53,6 +53,7 @@ def test_taomate_keeps_separate_scheduler_updates(monkeypatch):
     runner._step_execution_batch = lambda states: runner_module.DiffusionModelRunner._step_execution_batch(
         runner, states
     )
+    runner._remove_paged_kv_requests = runner_module.DiffusionModelRunner._remove_paged_kv_requests.__get__(runner)
     output = runner_module.DiffusionModelRunner._execute_stepwise_core(
         runner, SimpleNamespace(), record_output_peak_memory=False
     )
@@ -131,6 +132,7 @@ def test_runner_dispatch_advances_once_and_decodes(monkeypatch, sampler_owned):
     runner._step_execution_batch = lambda states: runner_module.DiffusionModelRunner._step_execution_batch(
         runner, states
     )
+    runner._remove_paged_kv_requests = runner_module.DiffusionModelRunner._remove_paged_kv_requests.__get__(runner)
     output = runner_module.DiffusionModelRunner._execute_stepwise_core(
         runner, SimpleNamespace(), record_output_peak_memory=False
     )

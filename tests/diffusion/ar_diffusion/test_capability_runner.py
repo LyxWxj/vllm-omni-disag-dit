@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.data import DiffusionOutput
-from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents
+from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents, PipelineParallelMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
@@ -788,7 +788,7 @@ def test_execute_stepwise_closes_session_for_scheduler_aborted_request(monkeypat
 
 
 @pytest.mark.parametrize("feedback_error", [False, True])
-def test_worker_release_held_request_closes_segmented_kv_without_another_wave(feedback_error):
+def test_worker_release_held_request_closes_segmented_kv_without_another_wave(monkeypatch, feedback_error):
     from tests.diffusion.ar_diffusion.test_segmented_kv import append, make_cache, make_state
     from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
@@ -814,6 +814,8 @@ def test_worker_release_held_request_closes_segmented_kv_without_another_wave(fe
         raise RuntimeError("feedback failed")
 
     if feedback_error:
+        # PP pipelines own their feedback receive at the release hook boundary.
+        monkeypatch.setattr(pipeline, "release_step_request", PipelineParallelMixin.resolve_step_inputs, raising=False)
         state.latents = AsyncLatents({}, [SimpleNamespace(wait=fail_feedback)], [])
     runner.state_cache["held"] = state
     runner._stepwise_chunk_started["held"] = 0.0

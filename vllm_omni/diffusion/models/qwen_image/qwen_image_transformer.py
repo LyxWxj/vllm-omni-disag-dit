@@ -29,7 +29,7 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.utils import PPMissingLayer, make_layers
+from vllm.model_executor.models.utils import PPMissingLayer, make_empty_intermediate_tensors_factory, make_layers
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.quantization.component_config import safe_quant_config
@@ -1485,6 +1485,9 @@ class QwenImageTransformer2DModel(CachedTransformer):
         self.in_channels = in_channels
         self.out_channels = out_channels or in_channels
         self.inner_dim = num_attention_heads * attention_head_dim
+        self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+            ["hidden_states", "encoder_hidden_states"], self.inner_dim
+        )
         self.guidance_embeds = guidance_embeds
         self.quant_config = quant_config
 
@@ -1665,8 +1668,14 @@ class QwenImageTransformer2DModel(CachedTransformer):
                 raise ValueError("Qwen-Image non-first PP stage requires intermediate_tensors")
             # Every block updates both streams. Re-encoding the prompt here
             # would discard all text attention work from the preceding stage.
-            hidden_states = intermediate_tensors["hidden_states"]
-            encoder_hidden_states = intermediate_tensors["encoder_hidden_states"]
+            received_hidden = intermediate_tensors["hidden_states"]
+            received_encoder = intermediate_tensors["encoder_hidden_states"]
+            if received_hidden.ndim == 2:
+                # CopyEngineTransport sends one token per buffer row.
+                received_hidden = received_hidden.view_as(hidden_states)
+                received_encoder = received_encoder.view(*encoder_hidden_states.shape[:-1], self.inner_dim)
+            hidden_states = received_hidden
+            encoder_hidden_states = received_encoder
 
         # Check for SP auto_pad: create attention mask dynamically if padding was applied
         # In Ulysses mode, attention is computed on the FULL sequence (after All-to-All)

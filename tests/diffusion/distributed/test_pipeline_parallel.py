@@ -9,6 +9,7 @@ real multi-GPU NCCL collectives.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Literal
 
 import pytest
@@ -30,6 +31,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     initialize_model_parallel,
 )
 from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents, PipelineParallelMixin
+from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
 from vllm_omni.platforms import current_omni_platform
 
 _TWO_GPU = hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=2)
@@ -126,6 +128,8 @@ class MockPipelineParallel(PipelineParallelMixin, CFGParallelMixin):
         device:     Target device for layer weights (default: CPU).
         dtype:      Target dtype for layer weights (default: float32).
     """
+
+    supports_pp_copy_engine = True
 
     def __init__(
         self,
@@ -694,8 +698,13 @@ def predict_noise_worker(
     pipeline, positive_kwargs, negative_kwargs = make_pipeline_and_inputs(
         test_config, dtype, device, do_true_cfg=do_true_cfg
     )
+    pipeline.transformer = SimpleNamespace(make_empty_intermediate_tensors=pipeline.make_empty_intermediate_tensors)
+    context = ForwardContext(
+        vllm_config=SimpleNamespace(),
+        omni_diffusion_config=SimpleNamespace(dtype=dtype, max_num_batched_tokens=32),
+    )
 
-    with torch.inference_mode():
+    with torch.inference_mode(), override_forward_context(context):
         noise_pred = pipeline.predict_noise_maybe_with_cfg(
             do_true_cfg=do_true_cfg,
             true_cfg_scale=test_config["cfg_scale"],
@@ -876,6 +885,33 @@ def test_predict_noise_parity(pp_size, cfg_size, do_true_cfg, dtype, num_layers,
         input_seed=input_seed,
         rtol=rtol,
         atol=atol,
+        device_kind="cuda",
+        init_method=get_file_store_init_method(),
+    )
+
+
+@pytest.mark.full_model
+@pytest.mark.diffusion
+@pytest.mark.parallel
+@pytest.mark.parametrize("do_true_cfg", [pytest.param(enabled, marks=_TWO_GPU) for enabled in (False, True)])
+def test_copy_engine_predict_noise_parity(monkeypatch, do_true_cfg):
+    pytest.importorskip("vllm.distributed.pp_transport")
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cuda() or not current_platform.is_fully_connected(
+        [current_platform.visible_device_id_to_physical_device_id(i) for i in range(2)]
+    ):
+        pytest.skip("CopyEngineTransport requires two NVLink-connected CUDA devices")
+    monkeypatch.setenv("VLLM_PP_TRANSPORT", "copy_engine")
+    _run_predict_noise(
+        pp_size=2,
+        cfg_size=1,
+        do_true_cfg=do_true_cfg,
+        dtype=torch.bfloat16,
+        num_layers=4,
+        input_seed=100,
+        rtol=1e-3,
+        atol=1e-4,
         device_kind="cuda",
         init_method=get_file_store_init_method(),
     )

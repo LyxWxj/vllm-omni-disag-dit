@@ -32,6 +32,7 @@ If you only need to use the distributed environment without model parallelism,
 import inspect
 import sys
 from math import prod
+from os import environ
 
 import torch
 import torch.distributed
@@ -1111,6 +1112,14 @@ def _initialize_model_parallel(
         # does not own. Keep the rank layout but build a vLLM coordinator.
         vllm_parallel_state._PCP = init_vllm_model_parallel_group(
             group_ranks=sp_group_ranks,
+            local_rank=get_world_group().local_rank,
+            backend=backend,
+            group_name="pcp",
+        )
+    elif pipeline_parallel_size > 1 and environ.get("VLLM_PP_TRANSPORT") == "copy_engine":
+        # CopyEngineTransport checks PCP even when diffusion uses separate SP groups.
+        vllm_parallel_state._PCP = init_vllm_model_parallel_group(
+            group_ranks=[[rank] for rank in range(world_size)],
             local_rank=get_world_group().local_rank,
             backend=backend,
             group_name="pcp",
