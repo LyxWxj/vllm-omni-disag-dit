@@ -206,6 +206,17 @@ def minimax_h3_image_run_sigmas(pdd_sigmas: Sequence[float]) -> list[float]:
     return torch.cat((1.0 - timesteps, torch.zeros(1, dtype=torch.float32))).tolist()
 
 
+def minimax_h3_image_cached_schedule(
+    pdd_sigmas: Sequence[float], device: torch.device
+) -> tuple[tuple[float, ...], tuple[float, ...], torch.Tensor]:
+    """Materialize the fixed image PDD sigmas and Euler deltas once per pipeline."""
+    run_sigmas = tuple(minimax_h3_image_run_sigmas(pdd_sigmas))
+    timesteps = tuple(1.0 - sigma for sigma in run_sigmas[:-1])
+    sigma_values = torch.tensor(run_sigmas, dtype=torch.float32, device=device)
+    deltas = sigma_values[:-1] - sigma_values[1:]
+    return run_sigmas, timesteps, deltas
+
+
 def minimax_h3_image_presentation(
     tokenizer: Any, *, prompt: str, image_token_counts: Sequence[int]
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
@@ -250,13 +261,9 @@ def _require_reference_prefix(update_mask: torch.Tensor, n_cond: int) -> None:
 
 
 def _euler_target_step(rows: torch.Tensor, velocity: torch.Tensor, n_cond: int, delta: torch.Tensor) -> None:
-    """In-place eta-0 Euler update of the target rows: ``x + (sigma_k - sigma_{k+1}) * v``.
-
-    Algebraically equal to ``minimax_h3_euler_eta0_step`` on ``x0 = x + sigma_k * v``;
-    kept in this form because it is the released sampler's arithmetic.
-    """
+    """Apply the eta-0 Euler delta to target rows with one in-place multiply-add."""
     target = rows[n_cond:]
-    target.copy_(target + delta * velocity[n_cond:].float())
+    target.addcmul_(velocity[n_cond:].float(), delta)
 
 
 def _image_packed_seq_len(used_rows: int) -> int:
@@ -373,6 +380,9 @@ class MiniMaxH3ImagePipeline(
             json.loads((self.pdd_heads_path.parent / "pdd_config.json").read_text(encoding="utf-8"))
         )
         self.num_steps = len(self.pdd_sigmas) - 1
+        self.pdd_run_sigmas, self.pdd_timesteps, self.pdd_deltas = minimax_h3_image_cached_schedule(
+            self.pdd_sigmas, self.device
+        )
         additional = od_config.additional_config or {}
         self.min_generation_area: int | None = additional.get(
             "min_generation_area", MINIMAX_H3_IMAGE_DEFAULT_MIN_GENERATION_AREA
@@ -704,19 +714,17 @@ class MiniMaxH3ImagePipeline(
         tags = packed["token_tags"].clone()
         tags[packed["text_pos"].view(-1)] = text_tags
         branch = MiniMaxH3DenoiseBranch(packed=packed, text_embeddings=hidden, token_tags=tags, device=self.device)
+        branch.prepare_text_condition(self.transformer)
         branch.prepare_rope_table(self.transformer)
         n_cond = int(anchors.shape[0])
         _require_reference_prefix(packed["update_mask"], n_cond)
         anchors = anchors.to(self.device)
         video_rows = torch.cat((anchors, target_noise.to(self.device)), dim=0)
         audio_rows = torch.empty((0, MINIMAX_H3_AUDIO_ROW_WIDTH), device=self.device, dtype=torch.float32)
-        sigmas = minimax_h3_image_run_sigmas(self.pdd_sigmas)
-        sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
-        deltas = sigma_values[:-1] - sigma_values[1:]
         with self.progress_bar(total=num_steps) as progress_bar:
             for step in range(num_steps):
                 check_request_cancellation()
-                t = 1.0 - sigmas[step]
+                t = self.pdd_timesteps[step]
                 kwargs = branch.forward_kwargs(
                     video_rows=video_rows,
                     audio_rows=audio_rows,
@@ -732,7 +740,7 @@ class MiniMaxH3ImagePipeline(
                 if use_block_graph and not grids:
                     kwargs["use_block_graph"] = True
                 velocity, _ = self.transformer(pdd_step=step, **kwargs)
-                _euler_target_step(video_rows, velocity, n_cond, deltas[step])
+                _euler_target_step(video_rows, velocity, n_cond, self.pdd_deltas[step])
                 progress_bar.update()
         return video_rows[n_cond:]
 
@@ -777,7 +785,7 @@ class MiniMaxH3ImagePipeline(
                 use_block_graph=not request.sampling_params.lora_request and not request.is_dummy_run(),
             )
         latent = minimax_h3_unpatchify_video_tokens(
-            target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
+            target, latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
         )
         if parsed["output_type"] == "latent":
             return DiffusionOutput(output=latent)

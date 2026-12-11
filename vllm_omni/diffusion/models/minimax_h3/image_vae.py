@@ -267,6 +267,9 @@ class _ViT2dDecoder(nn.Module):
         self.pos_embed = _RotaryEmbedding2d(
             int(dim_head * float(config["rope_dim_ratio"])), float(config["rope_theta"])
         )
+        self._rope_cache: dict[
+            tuple[int, int, torch.device, torch.dtype, torch.dtype], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
         self.x_embedder = nn.Linear(in_channels, dim)
         self.register_tokens = nn.Parameter(torch.zeros(1, int(config.get("num_register_tokens", 4)), dim))
         self.transformer_blocks = nn.ModuleList(
@@ -282,6 +285,27 @@ class _ViT2dDecoder(nn.Module):
         with torch.autocast(x.device.type, enabled=False):
             return linear(x.to(linear.weight.dtype)).to(out_dtype)
 
+    def _position_embeddings(
+        self,
+        height: int,
+        width: int,
+        *,
+        device: torch.device,
+        input_dtype: torch.dtype,
+        output_dtype: torch.dtype,
+        suffix_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (height, width, device, input_dtype, output_dtype)
+        cached = self._rope_cache.get(key)
+        if cached is None:
+            ids = _token_ids_2d(height, width, device, input_dtype)
+            if suffix_tokens:
+                ids = torch.cat([ids, ids.new_zeros(1, suffix_tokens, 2)], dim=1)
+            cos, sin = self.pos_embed(ids)
+            cached = (cos.to(output_dtype), sin.to(output_dtype))
+            self._rope_cache[key] = cached
+        return cached
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """``[B, C, h, w]`` latents to ``[B, 3, 16h, 16w]`` normalized pixels."""
         batch, _, height, width = x.shape
@@ -290,13 +314,17 @@ class _ViT2dDecoder(nn.Module):
         num_patches = hidden.shape[1]
         suffix = [self.register_tokens.expand(batch, -1, -1), torch.zeros_like(hidden[:, :1])]
         hidden = torch.cat([hidden, *suffix], dim=1)
-        ids = _token_ids_2d(height, width, x.device, x.dtype)
-        ids = torch.cat([ids, ids.new_zeros(1, hidden.shape[1] - num_patches, 2)], dim=1)
         rope_dtype = (
             torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else hidden.dtype
         )
-        cos, sin = self.pos_embed(ids)
-        rope = (cos.to(rope_dtype), sin.to(rope_dtype))
+        rope = self._position_embeddings(
+            height,
+            width,
+            device=x.device,
+            input_dtype=x.dtype,
+            output_dtype=rope_dtype,
+            suffix_tokens=hidden.shape[1] - num_patches,
+        )
         for block in self.transformer_blocks:
             hidden = block(hidden, rope)
         hidden = self.norm_out(hidden)
@@ -512,6 +540,8 @@ class MiniMaxH3ImageVAE(nn.Module):
                 module.to(dtype)
                 for m in ropes:
                     m.restore_fp32_inv_freq()
+                if module is self.decoder:
+                    self.decoder._rope_cache.clear()
                 self._decode_graphs = None
 
     @torch.inference_mode()

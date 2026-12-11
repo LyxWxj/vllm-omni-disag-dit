@@ -117,8 +117,19 @@ class MiniMaxH3DenoiseBranch:
             groups[positions] = group
         self.timestep_groups_present = tuple(sorted(set(groups.tolist())))
         self.timestep_group_dev = groups.to(device)
+        source_for_group = (0, 0, 2, 3, 4)
+        active_sources = tuple(sorted({source_for_group[group] for group in self.timestep_groups_present}))
+        source_to_active = {source: index for index, source in enumerate(active_sources)}
+        self.unique_timestep_source_ids = torch.tensor(active_sources, dtype=torch.long)
+        self.unique_timestep_group_source_ids = torch.tensor(
+            [source_to_active.get(source_for_group[group], 0) for group in range(len(source_for_group))],
+            dtype=torch.long,
+        )
         self.x_base = torch.zeros(1, seq_len, MINIMAX_H3_VIDEO_ROW_WIDTH, dtype=torch.float32, device=device)
-        self.audio_x_base = torch.zeros(1, seq_len, MINIMAX_H3_AUDIO_ROW_WIDTH, dtype=torch.float32, device=device)
+        if self.audio_pos.numel():
+            self.audio_x_base = torch.zeros(1, seq_len, MINIMAX_H3_AUDIO_ROW_WIDTH, dtype=torch.float32, device=device)
+        else:
+            self.audio_x_base = torch.empty(1, 0, MINIMAX_H3_AUDIO_ROW_WIDTH, dtype=torch.float32, device=device)
         self.text_pos_dev = packed["text_pos"].view(-1).to(torch.long).to(device)
         self.token_tags_dev = token_tags.view(-1).to(torch.long).to(device)
         self.img_position_ids_dev = packed["img_position_ids"].to(device)
@@ -198,6 +209,19 @@ class MiniMaxH3DenoiseBranch:
             seq_len=self.seq_len,
         )
 
+    def prepare_text_condition(self, model: Any) -> None:
+        """Cache the request's fixed text projection and refinement once."""
+        prepare = getattr(model, "prepare_text_condition", None)
+        if not callable(prepare):
+            return
+        refiner = self.static_kwargs["refiner_packed_seq_params"]
+        self.static_kwargs["prepared_text_embeddings"] = prepare(
+            self.text_embeddings_dev,
+            cu_seqlens=refiner["cu_seqlens_q"],
+            max_seqlen=int(refiner["max_seqlen_q"]),
+            num_requests=1,
+        )
+
     def forward_kwargs(
         self,
         *,
@@ -210,10 +234,11 @@ class MiniMaxH3DenoiseBranch:
         video_target_timesteps: torch.Tensor | None = None,
         audio_target_timesteps: torch.Tensor | None = None,
     ) -> dict[str, Any]:
-        x = self.x_base.clone()
+        x = self.x_base
         x[0].index_copy_(0, self.img_pos_dev, video_rows)
-        audio_x = self.audio_x_base.clone()
-        audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
+        audio_x = self.audio_x_base
+        if self.audio_pos_dev.numel():
+            audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
         if video_target_timesteps is None and audio_target_timesteps is None:
             unique_timesteps, inverse_indices = self._unique_step_timesteps(
                 t_video=t_video,
@@ -249,15 +274,16 @@ class MiniMaxH3DenoiseBranch:
         imgvid_cond_timestep: float,
         audio_ref_cond_timestep: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sorted unique timesteps and inverse indices of fill_timesteps' rows, without a host sync."""
+        """Build active timestep embeddings and reuse the precomputed row mapping."""
         audio_timestep = t_audio if self.locked_audio_rows is None else 1.0
-        sources = (t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
-        values = torch.tensor([float(value) for value in sources], dtype=torch.float32).tolist()
-        unique = sorted({values[group] for group in self.timestep_groups_present})
-        lookup = [unique.index(value) if value in unique else 0 for value in values]
-        unique_dev = self._upload(torch.tensor(unique, dtype=torch.float32))
-        lookup_dev = self._upload(torch.tensor(lookup, dtype=torch.long))
-        return unique_dev, lookup_dev[self.timestep_group_dev]
+        source_values = torch.tensor(
+            [t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep],
+            dtype=torch.float32,
+        )
+        active_values = source_values.index_select(0, self.unique_timestep_source_ids)
+        unique, source_inverse = torch.unique(active_values, sorted=True, return_inverse=True)
+        inverse_by_group = source_inverse.index_select(0, self.unique_timestep_group_source_ids)
+        return self._upload(unique), self._upload(inverse_by_group)[self.timestep_group_dev]
 
     def _upload(self, host: torch.Tensor) -> torch.Tensor:
         if torch.device(self.device).type == "cuda":

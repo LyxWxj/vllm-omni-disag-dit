@@ -238,6 +238,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "skip_mask_out_condition",
         "use_block_graph",
         "prompt_embeds",
+        "prepared_text_embeddings",
         "img_pos_info",
         "audio_pos_info",
         "text_pos_info",
@@ -1251,6 +1252,7 @@ class MiniMaxH3DiTModel(nn.Module):
         seq_len: int,
         device: torch.device,
         local_span: tuple[int, int],
+        prepared_text_embeddings: torch.Tensor | None = None,
         num_requests: int = 1,
         global_positions: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1309,14 +1311,17 @@ class MiniMaxH3DiTModel(nn.Module):
         else:
             audio_embed, _ = self.audio_patch_proj(audio_rows)
 
-        text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
-        text_embed, _ = self.condition_proj(text_rows)
-        text_embed = self.token_refiner(
-            text_embed,
-            cu_seqlens=refiner_cu_seqlens,
-            max_seqlen=refiner_max_seqlen,
-            num_requests=num_requests,
-        )
+        if prepared_text_embeddings is None:
+            text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
+            text_embed, _ = self.condition_proj(text_rows)
+            text_embed = self.token_refiner(
+                text_embed,
+                cu_seqlens=refiner_cu_seqlens,
+                max_seqlen=refiner_max_seqlen,
+                num_requests=num_requests,
+            )
+        else:
+            text_embed = prepared_text_embeddings
         if text_local_indices is not None:
             text_embed = text_embed.index_select(0, text_local_indices)
 
@@ -1343,6 +1348,24 @@ class MiniMaxH3DiTModel(nn.Module):
 
         t_emb = self.time_embedder(unique_timesteps)
         return embeddings, t_emb
+
+    def prepare_text_condition(
+        self,
+        text_embeddings: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        num_requests: int = 1,
+    ) -> torch.Tensor:
+        """Project and refine fixed prompt rows once for a denoise branch."""
+        text_rows = text_embeddings.to(dtype=_BF16_DTYPE)
+        text_embed, _ = self.condition_proj(text_rows)
+        return self.token_refiner(
+            text_embed,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            num_requests=num_requests,
+        )
 
     def create_reference_kv_state(
         self,
@@ -1398,6 +1421,7 @@ class MiniMaxH3DiTModel(nn.Module):
         token_tags = _required_kwarg(kwargs, "token_tags").view(-1).to(torch.long)
         skip_mask_out_condition = bool(kwargs.get("skip_mask_out_condition", False))
         text_selected = _required_kwarg(kwargs, "prompt_embeds")
+        prepared_text_embeddings = kwargs.get("prepared_text_embeddings")
 
         img_pos = self._pos_ids(_required_kwarg(kwargs, "img_pos_info"), "img_pos_info")
         audio_pos = self._pos_ids(_required_kwarg(kwargs, "audio_pos_info"), "audio_pos_info")
@@ -1501,6 +1525,7 @@ class MiniMaxH3DiTModel(nn.Module):
             x=x,
             audio_x=audio_x,
             text_embeddings_selected=text_selected,
+            prepared_text_embeddings=prepared_text_embeddings,
             unique_timesteps=unique_timesteps.view(-1).to(device),
             img_pos=img_pos.to(device),
             audio_pos=audio_pos.to(device),
