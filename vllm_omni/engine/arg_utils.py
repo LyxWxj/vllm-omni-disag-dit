@@ -433,7 +433,7 @@ class OmniEngineArgs(EngineArgs):
     tts_max_instructions_length: int | None = None
     enable_diffusion_pipeline_profiler: bool | None = None
     # Diffusion parallel knobs registered by the serve CLI (``--usp``,
-    # ``--ulysses-mode``, ``--ring-degree``, ``--allgather-degree``,
+    # ``--ulysses-mode``, ``--ulysses-overlap-chunks``, ``--ring-degree``, ``--allgather-degree``,
     # ``--use-hsdp``, ``--hsdp-*``, ``--cfg-parallel-size``,
     # ``--vae-patch-parallel-size``, ``--vae-parallel-mode``) and consumed by
     # ``DiffusionParallelConfig`` through the generic diffusion fallback.
@@ -445,6 +445,7 @@ class OmniEngineArgs(EngineArgs):
     ulysses_degree: int | None = None
     ulysses_mode: str | None = None
     ulysses_a2a_permute: bool | None = None
+    ulysses_overlap_chunks: int | None = None
     ring_degree: int | None = None
     allgather_degree: int | None = None
     use_hsdp: bool | None = None
@@ -810,6 +811,7 @@ class OrchestratorArgs:
     ulysses_degree: int | None = None
     ulysses_mode: str = "strict"
     ulysses_a2a_permute: bool | None = None
+    ulysses_overlap_chunks: int | None = None
     ring_degree: int | None = None
     allgather_degree: int | None = None
     diffusion_quantization_config: str | None = None
@@ -949,6 +951,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "ulysses_degree",
         "ulysses_mode",
         "ulysses_a2a_permute",
+        "ulysses_overlap_chunks",
         "ring_degree",
         "allgather_degree",
         "use_hsdp",

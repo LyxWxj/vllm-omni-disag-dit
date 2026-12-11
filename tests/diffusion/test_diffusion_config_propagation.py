@@ -91,6 +91,24 @@ class TestParallelConfigPropagation:
         assert od.parallel_config.ring_degree == 1
         assert od.parallel_config.ulysses_a2a_permute is True
 
+    def test_ulysses_overlap_chunks_roundtrip(self):
+        pc = DiffusionParallelConfig(ulysses_degree=4, ulysses_overlap_chunks=2)
+        od = _roundtrip_diffusion_config(model="x", parallel_config=pc)
+        assert od.parallel_config.ulysses_overlap_chunks == 2
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"ulysses_degree": 1},
+            {"ulysses_degree": 2, "ring_degree": 2},
+            {"ulysses_degree": 2, "allgather_degree": 2},
+            {"ulysses_degree": 2, "ulysses_mode": "advanced_uaa"},
+        ],
+    )
+    def test_ulysses_overlap_chunks_requires_strict_pure_ulysses(self, kwargs):
+        with pytest.raises(ValueError, match="strict pure Ulysses"):
+            DiffusionParallelConfig(ulysses_overlap_chunks=2, **kwargs)
+
     def test_mask_sp_padding_roundtrip(self):
         pc = DiffusionParallelConfig(ulysses_degree=2, mask_sp_padding=True)
         od = _roundtrip_diffusion_config(model="x", parallel_config=pc)

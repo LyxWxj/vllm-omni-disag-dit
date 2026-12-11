@@ -120,12 +120,16 @@ def build_parallel_attention_strategy(
     # Ulysses (or Hybrid Ulysses+Ring)
     if ulysses_degree > 1:
         logger.debug(f"Using UlyssesParallelAttention (ulysses_degree={ulysses_degree})")
+        ce_overlap_chunks = getattr(p, "ulysses_overlap_chunks", 0)
+        if ce_overlap_chunks:
+            logger.info_once("Strict Ulysses HCCL overlap configured with chunks=%d", ce_overlap_chunks)
         return UlyssesParallelAttention(
             sp_group=sp_group,
             scatter_idx=scatter_idx,
             gather_idx=gather_idx,
             use_sync=use_sync,
             ulysses_a2a_permute=ulysses_a2a_permute,
+            ce_overlap_chunks=ce_overlap_chunks,
         )
 
     # Pure Ring Attention

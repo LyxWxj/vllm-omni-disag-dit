@@ -1670,6 +1670,13 @@ class DiffusionWorker:
             logger.exception("Failed to release fused Ulysses symmetric-memory workspaces")
 
         try:
+            ulysses_overlap = sys.modules.get("vllm_omni.diffusion.attention.parallel.ulysses_overlap_npu")
+            if ulysses_overlap is not None:
+                ulysses_overlap.clear_ulysses_overlap_npu_runners()
+        except Exception:
+            logger.exception("Failed to release NPU Ulysses overlap buffers")
+
+        try:
             destroy_distributed_env()
         except Exception:
             logger.exception("Failed to destroy diffusion distributed environment")

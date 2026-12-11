@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
+from vllm_omni.diffusion.attention.layer import _npu_ulysses_overlap_metadata_blocker
 from vllm_omni.diffusion.attention.parallel import ulysses
 from vllm_omni.diffusion.distributed import a2a_permute
 
@@ -54,9 +56,39 @@ def test_selected_transport_handles_qkv_and_output(monkeypatch, use_ce):
     assert result.shape == (1, 16, 8, 64)
 
 
+def test_npu_overlap_chunk_count_is_stored_without_enabling_symmetric_memory():
+    sp = SimpleNamespace(
+        ulysses_group=SimpleNamespace(group_name="subgroup"),
+        ulysses_world_size=4,
+        ring_world_size=1,
+        allgather_world_size=1,
+    )
+    strategy = ulysses.UlyssesParallelAttention(sp, 2, 1, False, ce_overlap_chunks=2)
+    assert strategy.ce_overlap_chunks == 2
+    assert strategy._ulysses_a2a_permute is False
+
+
+def test_npu_overlap_preserves_mask_free_packed_padding():
+    metadata = AttentionMetadata(
+        packed_padding=PackedPaddingMetadata(
+            q_length=8,
+            kv_length=8,
+            cu_seqlens_q=torch.tensor([0, 8], dtype=torch.int32),
+            cu_seqlens_k=torch.tensor([0, 8], dtype=torch.int32),
+        )
+    )
+    assert _npu_ulysses_overlap_metadata_blocker(metadata) is None
+
+
+def test_npu_overlap_rejects_attention_masks():
+    metadata = AttentionMetadata(attn_mask=torch.ones((1, 8), dtype=torch.bool))
+    assert _npu_ulysses_overlap_metadata_blocker(metadata) == "attention mask"
+
+
 @pytest.mark.parametrize("scatter,gather,size", [(1, 2, 2), (2, 1, 1)])
 def test_ineligible_layout_does_not_initialize_ce(monkeypatch, scatter, gather, size):
     sp = SimpleNamespace(ulysses_group=None, ulysses_world_size=size, ring_world_size=1, allgather_world_size=1)
+    monkeypatch.setattr(a2a_permute.current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setattr(
         a2a_permute, "ensure_a2a_permute_available", lambda: pytest.fail("Unexpected CE initialization")
     )

@@ -16,6 +16,7 @@ from dataclasses import MISSING, dataclass, fields, replace
 from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.library import Library
 from vllm.config import VllmConfig, set_current_vllm_config
@@ -72,6 +73,33 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.data import AttentionScheduleConfig, AttentionSpec, OmniDiffusionConfig
 
 logger = init_logger(__name__)
+
+_NPU_ULYSSES_OVERLAP_MIN_PEER_BYTES = 3 << 20
+_NPU_ULYSSES_OVERLAP_VERDICTS: dict[tuple[object, ...], bool] = {}
+
+
+def _npu_ulysses_overlap_metadata_blocker(attn_metadata: AttentionMetadata | None) -> str | None:
+    """Return whether metadata needs behavior the chunked dense path cannot preserve."""
+    if attn_metadata is None:
+        return None
+    if attn_metadata.attn_mask is not None:
+        return "attention mask"
+    if (
+        attn_metadata.joint_query is not None
+        or attn_metadata.joint_key is not None
+        or attn_metadata.joint_value is not None
+        or attn_metadata.joint_attn_mask is not None
+    ):
+        return "joint attention tensors or mask"
+    if attn_metadata.cross_query_mask is not None:
+        return "cross-query mask"
+    if attn_metadata.full_attn_spans is not None or attn_metadata.query_ranges is not None:
+        return "piecewise or ranged attention"
+    if "gate_compress" in attn_metadata.extra:
+        return "gate-compressed attention"
+    if "minimax_h3_reference_kv_post_parallel" in attn_metadata.extra:
+        return "post-parallel reference K/V"
+    return None
 
 
 def _canonical_json(value: object) -> str | object:
@@ -1208,6 +1236,8 @@ class Attention(nn.Module):
         key: torch.Tensor,
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
+        *,
+        allow_npu_ulysses_overlap: bool = True,
     ) -> torch.Tensor:
         if getattr(self, "_explicit_cross_contract", False):
             self._validate_cross_inputs(query, key, value, attn_metadata)
@@ -1250,6 +1280,13 @@ class Attention(nn.Module):
                 )
             if strategy_name == "ulysses" and get_ulysses_mode(default="strict") != "strict":
                 raise NotImplementedError("paged Scheduler KV currently supports only strict Ulysses")
+
+        if allow_npu_ulysses_overlap:
+            chunks = self._npu_ulysses_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)
+            if chunks:
+                output = self._npu_ulysses_overlap_or_none(strategy, query, key, value, attn_metadata, chunks)
+                if output is not None:
+                    return output
 
         # 1. Prepare inputs (Communication / Resharding)
         # For Ulysses: AllToAll Q/K/V; Slicing joint_q/k/v
@@ -1476,6 +1513,140 @@ class Attention(nn.Module):
         """Return whether this layer will use Scheduler-managed paged KV."""
 
         return self.paged_kv_cache_role is not None and self._active_paged_kv_adapter() is not None
+
+    def _npu_ulysses_overlap_chunks(self, strategy, query, key, value, attn_metadata, use_paged_attention) -> int:
+        chunks = int(getattr(strategy, "ce_overlap_chunks", 0))
+        if chunks <= 0:
+            return 0
+        if (
+            query.device.type != "npu"
+            or strategy.name != "ulysses"
+            or use_paged_attention
+            or self.use_ring
+            or self._has_custom_attention
+            or getattr(self, "_explicit_cross_contract", False)
+            or self.causal
+            or get_ulysses_mode(default="strict") != "strict"
+        ):
+            logger.info_once(
+                "Ulysses NPU overlap requested but this attention layer does not meet the execution prerequisites"
+            )
+            return 0
+        sp_group = getattr(strategy, "_sp_group", None)
+        if (
+            sp_group is None
+            or sp_group.ulysses_world_size <= 1
+            or sp_group.ring_world_size != 1
+            or sp_group.allgather_world_size != 1
+            or strategy._scatter_idx != 2
+            or strategy._gather_idx != 1
+        ):
+            logger.info_once("Ulysses NPU overlap requested but this layer is not on a pure Ulysses Q/K/V exchange")
+            return 0
+        capture = getattr(torch.npu, "is_current_stream_capturing", None)
+        if callable(capture) and capture():
+            logger.info_once("Ulysses NPU overlap requested during graph capture, using the standard exchange")
+            return 0
+        if query.ndim != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
+            logger.info_once(
+                "Ulysses NPU overlap skipped for incompatible Q/K/V shapes %s, %s, %s",
+                tuple(query.shape),
+                tuple(key.shape),
+                tuple(value.shape),
+            )
+            return 0
+        if any(
+            t.dtype != query.dtype or t.stride(-1) != 1 or t.stride(-2) != t.shape[-1] for t in (query, key, value)
+        ):
+            logger.info_once("Ulysses NPU overlap skipped because Q/K/V do not share a dense head layout")
+            return 0
+        divisor = sp_group.ulysses_world_size * chunks
+        if query.shape[2] % divisor:
+            logger.info_once(
+                "Ulysses NPU overlap skipped because %d heads are not divisible by Ulysses=%d x chunks=%d",
+                query.shape[2],
+                sp_group.ulysses_world_size,
+                chunks,
+            )
+            return 0
+        peer_bytes = query.shape[1] * (query.shape[2] // divisor) * query.shape[3] * query.element_size()
+        if peer_bytes < _NPU_ULYSSES_OVERLAP_MIN_PEER_BYTES:
+            logger.info_once(
+                "Ulysses NPU overlap skipped because the peer slice is %d bytes, below the %d-byte minimum",
+                peer_bytes,
+                _NPU_ULYSSES_OVERLAP_MIN_PEER_BYTES,
+            )
+            return 0
+        blocker = _npu_ulysses_overlap_metadata_blocker(attn_metadata)
+        if blocker is not None:
+            logger.info_once("Ulysses NPU overlap skipped for unsupported attention metadata: %s", blocker)
+            return 0
+        if attn_metadata is not None and attn_metadata.packed_padding is not None:
+            _, backend, _ = self.effective_attention()
+            if backend is None or backend.get_name() != SDPABackend.get_name():
+                logger.info_once(
+                    "Ulysses NPU overlap skipped because packed padding requires the TORCH_SDPA backend"
+                )
+                return 0
+        return chunks
+
+    @torch.compiler.disable
+    def _run_npu_ulysses_overlap(self, strategy, query, key, value, attn_metadata, chunks: int) -> torch.Tensor:
+        from vllm_omni.diffusion.attention.parallel.ulysses_overlap_npu import run_ulysses_overlap_npu
+
+        metadata = self._with_kv_cache_dtype(attn_metadata)
+        output = run_ulysses_overlap_npu(
+            strategy._ulysses_pg,
+            query,
+            key,
+            value,
+            lambda q, k, v: self._run_local_attention(q, k, v, metadata),
+            chunks=chunks,
+        )
+        return output.clone()
+
+    @torch.compiler.disable
+    def _npu_ulysses_overlap_or_none(
+        self, strategy, query, key, value, attn_metadata, chunks: int
+    ) -> torch.Tensor | None:
+        impl = self.effective_attention()[0]
+        verdict_key = (
+            getattr(strategy._ulysses_pg, "group_name", None),
+            type(impl).__qualname__,
+            tuple(query.shape),
+            query.dtype,
+            chunks,
+        )
+        exact = _NPU_ULYSSES_OVERLAP_VERDICTS.get(verdict_key)
+        if exact is not None:
+            return self._run_npu_ulysses_overlap(strategy, query, key, value, attn_metadata, chunks) if exact else None
+
+        try:
+            overlapped = self._run_npu_ulysses_overlap(strategy, query, key, value, attn_metadata, chunks)
+            _NPU_ULYSSES_OVERLAP_VERDICTS[verdict_key] = False
+            reference = self._forward_impl(query, key, value, attn_metadata, allow_npu_ulysses_overlap=False)
+            same = torch.tensor([int(torch.equal(overlapped, reference))], dtype=torch.int32, device=query.device)
+            dist.all_reduce(same, op=dist.ReduceOp.MIN, group=strategy._ulysses_pg)
+            exact = bool(same.item())
+            _NPU_ULYSSES_OVERLAP_VERDICTS[verdict_key] = exact
+        except BaseException:
+            _NPU_ULYSSES_OVERLAP_VERDICTS.pop(verdict_key, None)
+            raise
+        if not exact:
+            logger.info_once(
+                "Ulysses NPU overlap skipped for %s with %d chunks on %s: output differs from the standard exchange",
+                tuple(query.shape),
+                chunks,
+                type(impl).__name__,
+            )
+            return reference
+        logger.info_once(
+            "Ulysses NPU overlap enabled for %s with %d chunks on %s after bit-exact verification",
+            tuple(query.shape),
+            chunks,
+            type(impl).__name__,
+        )
+        return overlapped
 
     def _run_local_attention(self, query, key, value, attn_metadata):
         if self._has_custom_attention:

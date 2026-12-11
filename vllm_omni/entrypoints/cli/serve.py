@@ -822,6 +822,16 @@ class OmniServeCommand(CLISubcommand):
             ),
         )
         omni_config_group.add_argument(
+            "--ulysses-overlap-chunks",
+            type=int,
+            default=None,
+            help=(
+                "On Ascend, split each rank's strict-Ulysses heads into this many chunks and overlap "
+                "their HCCL exchanges with attention. Must divide the local head count. Small per-peer "
+                "slices, graph capture, Ring, and AllGather-KV use the standard exchange. Defaults to disabled."
+            ),
+        )
+        omni_config_group.add_argument(
             "--ring",
             "--ring-degree",
             dest="ring_degree",

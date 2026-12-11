@@ -306,6 +306,9 @@ class DiffusionParallelConfig:
     allocator, Triton-Ascend and a symmetric-memory runtime.
     """
 
+    ulysses_overlap_chunks: int = 0
+    """Overlap strict-Ulysses HCCL exchanges with chunk attention on NPU. Zero disables it."""
+
     cfg_parallel_size: int = 1
     """Number of ranks used to execute guidance passes in parallel."""
 
@@ -372,6 +375,7 @@ class DiffusionParallelConfig:
         assert self.ulysses_degree > 0, "Ulysses degree must be > 0"
         assert self.ring_degree > 0, "Ring degree must be > 0"
         assert self.allgather_degree > 0, "AllGather degree must be > 0"
+        assert self.ulysses_overlap_chunks >= 0, "Ulysses overlap chunks must be >= 0"
         assert self.cfg_parallel_size > 0, "CFG parallel size must be > 0"
         assert self.vae_patch_parallel_size > 0, "VAE patch parallel size must be > 0"
         assert self.vae_parallel_mode in {"tile", "batch", "spatial_shard_height", "spatial_shard_width"}, (
@@ -397,6 +401,16 @@ class DiffusionParallelConfig:
         assert self.ulysses_mode in {"strict", "advanced_uaa"}, (
             f"ulysses_mode must be one of {{'strict','advanced_uaa'}}, but got {self.ulysses_mode!r}."
         )
+        if self.ulysses_overlap_chunks > 0 and (
+            self.ulysses_degree <= 1
+            or self.ring_degree != 1
+            or self.allgather_degree != 1
+            or self.ulysses_mode != "strict"
+        ):
+            raise ValueError(
+                "ulysses_overlap_chunks requires strict pure Ulysses "
+                "(ulysses_degree > 1, ring_degree = 1, allgather_degree = 1)"
+            )
 
         # Validate HSDP configuration
         if self.use_hsdp:
