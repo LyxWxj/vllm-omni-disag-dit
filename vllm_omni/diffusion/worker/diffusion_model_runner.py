@@ -1979,7 +1979,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         # ``denoise_step`` and arms the approved packed path.
                         noise_pred = driver.run(input_batch, states, pipeline.denoise_step)
                     elif isinstance(pipeline, SupportsSamplingStep) and pipeline.denoise_step_updates_state:
-                        sample_results = pipeline.denoise_step(input_batch, states=states)
+                        sample_results = self._run_stage_operator(
+                            input_batch, DiffusionStageOperator.DENOISE_STEP, states=states
+                        )
                         if set(sample_results) != {state.request_id for state in states}:
                             raise ValueError("denoise_step must return a result for every active request")
                         noise_pred = None

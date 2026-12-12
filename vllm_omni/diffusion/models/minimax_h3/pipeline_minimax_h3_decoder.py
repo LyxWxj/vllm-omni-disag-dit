@@ -9,9 +9,11 @@ from typing import ClassVar
 import torch
 from torch import nn
 
+from vllm_omni.config.stage_config import DiffusionStageOperator
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.interface import SupportAudioOutput, SupportsComponentDiscovery
+from vllm_omni.diffusion.models.stage_mixin import DiffusionStageMixin
 from vllm_omni.diffusion.offloader.config import offload_streams_blocks
 from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
@@ -56,9 +58,10 @@ def resolve_minimax_h3_decoder_model_path(
 
 
 class MiniMaxH3DecoderPipeline(
-    nn.Module, DiffusionPipelineProfilerMixin, SupportAudioOutput, SupportsComponentDiscovery
+    DiffusionStageMixin, nn.Module, DiffusionPipelineProfilerMixin, SupportAudioOutput, SupportsComponentDiscovery
 ):
     supports_step_execution: ClassVar[bool] = False
+    _stage_operator_methods = {DiffusionStageOperator.DECODE: "forward"}
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
     dummy_run_num_frames: ClassVar[int] = 0
     _dit_modules: ClassVar[list[str]] = []
@@ -115,6 +118,7 @@ class MiniMaxH3DecoderPipeline(
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )
+        self.initialize_stage_execution()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # Both VAEs are loaded from native checkpoints in the constructor.

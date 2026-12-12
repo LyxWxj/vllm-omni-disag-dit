@@ -28,6 +28,7 @@ from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+from vllm_omni.config.stage_config import DiffusionStageOperator, DiffusionStageRole
 from vllm_omni.diffusion import envs
 from vllm_omni.diffusion.attention.schedule import (
     InvalidAttentionScheduleError,
@@ -57,6 +58,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportsComponentDiscovery,
 )
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
+from vllm_omni.diffusion.models.stage_mixin import DiffusionStageMixin
 from vllm_omni.diffusion.offloader import (
     BoundedAllocatorCache,
     OffloadPlan,
@@ -815,6 +817,7 @@ class _SingleRankEncoderGroup:
 
 
 class MiniMaxH3Pipeline(
+    DiffusionStageMixin,
     nn.Module,
     DenoiseProgressMixin,
     ProgressBarMixin,
@@ -828,6 +831,9 @@ class MiniMaxH3Pipeline(
 
     supports_step_execution: ClassVar[bool] = True
     denoise_step_updates_state: ClassVar[bool] = True
+    # Both step terminals unpack the joint sampler state. The denoise role
+    # hands off the resulting latents before entering the local decoder path.
+    _stage_operator_methods = {DiffusionStageOperator.STEP_OUTPUT: "post_decode"}
     manages_prompt_embed_cache: ClassVar[bool] = True
     _prompt_embed_cache: PromptEmbedCache | None = None
     # DiT implementation constructed for the primary ``transformer``.
@@ -1242,9 +1248,17 @@ class MiniMaxH3Pipeline(
                 or getattr(od_config, "weight_sharing", None) is not None
             ):
                 raise ValueError("MiniMax H3 file-backed offload cannot be combined with other weight management modes")
-        self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
-        self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
-        self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
+        stage_role = self._diffusion_stage_role()
+        if stage_role not in (DiffusionStageRole.FULL, DiffusionStageRole.DENOISE, DiffusionStageRole.DENOISE_DECODE):
+            raise ValueError(f"MiniMax H3 DiT pipeline does not implement role {stage_role.value!r}")
+        if stage_role is DiffusionStageRole.FULL:
+            self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
+            self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
+            self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
+        else:
+            self.load_text_encoder = False
+            self.load_vae_encoder = False
+            self.load_vae_decoder = stage_role is DiffusionStageRole.DENOISE_DECODE
         if not self.load_vae_decoder and self.load_vae_encoder:
             raise ValueError(
                 "MiniMax H3 external decoding requires vae_encoder=false and external encoder conditioning"
@@ -1692,6 +1706,7 @@ class MiniMaxH3Pipeline(
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
         )
+        self.initialize_stage_execution()
 
     def prepare_file_backed_offload(self) -> None:
         """Claim checkpoint sources after their manifests have been validated."""
@@ -5003,13 +5018,27 @@ class MiniMaxH3Pipeline(
             "preencode_batch_frames": shape.get("preencode_batch_frames", 17),
             "trim": shape.get("trim"),
         }
+        stage_durations = self.stage_durations if hasattr(self, "_stage_durations") else {}
+        if self._diffusion_stage_role() is DiffusionStageRole.DENOISE:
+            return DiffusionOutput(
+                custom_output={
+                    "minimax_h3_decode": {
+                        "video_latents": video_latents,
+                        "audio_latents": audio_latents,
+                        **decode_options,
+                    },
+                },
+                to_cpu=True,
+                stage_durations=stage_durations,
+            )
+        # Retain the standalone model_loaded.vae_decoder=false latent output.
         return DiffusionOutput(
             output={
                 "payload": {"trajectory": {"latents": {"video": video_latents, "audio": audio_latents}}},
                 "metadata": {"minimax_h3_decode": decode_options},
             },
             to_cpu=True,
-            stage_durations=(self.stage_durations if hasattr(self, "_stage_durations") else {}),
+            stage_durations=stage_durations,
         )
 
     # ------------------------------------------------------------------
@@ -5259,7 +5288,7 @@ class MiniMaxH3Pipeline(
             raise OmniClientError("Heun requires uncached model runs")
 
     def post_decode(self, state: StepRequestState, **kwargs: Any) -> DiffusionOutput:
-        """Unpack the denoised rows and run the joint video/audio VAE decode."""
+        """Unpack the denoised rows for local or disaggregated VAE decode."""
         del kwargs
         shape = state.extra[_STEP_SHAPE]
         video_latent, audio_latent = self._unpack_denoised_rows(

@@ -257,9 +257,12 @@ worker rank then picks one envelope from the wave:
 computing different requests.
 
 **Step mode** keeps `StepRequestState` in the runner. New requests run
-`prepare_encode()` once; every tick runs `denoise_step()` and
-`step_scheduler()`; completed requests run `post_decode()`. The scheduler keeps
-only lifecycle and progress metadata—it does not hold model tensors.
+`prepare_encode()` once. Each tick runs `denoise_step()`, followed by
+`step_scheduler()` when the sampler uses a separate state update. Pipelines
+implementing `SupportsSamplingStep` with `denoise_step_updates_state=True`
+advance the latents and step index in `denoise_step()`. Completed requests run
+`post_decode()` when the role includes decoding, or `step_output()` on a
+denoise-only stage. The scheduler keeps lifecycle and progress metadata.
 
 By default each runner call advances one denoise step. A runner subclass may
 opt in to chunk-step grouping; the AR runner does. It then advances a lone

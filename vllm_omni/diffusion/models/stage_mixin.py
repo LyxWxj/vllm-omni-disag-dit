@@ -12,6 +12,7 @@ from vllm_omni.config.stage_config import (
     resolve_diffusion_stage_role,
 )
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.models.interface import SupportsSamplingStep
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.utils import StepRequestState
@@ -48,7 +49,10 @@ class DiffusionStageMixin:
             )
 
         stage_role = self._diffusion_stage_role()
-        operators = stage_role.required_operators(step_execution=step_execution)
+        operators = stage_role.required_operators(
+            step_execution=step_execution,
+            denoise_step_updates_state=isinstance(self, SupportsSamplingStep) and self.denoise_step_updates_state,
+        )
         resolved_methods = {}
         missing = []
         for operator in operators:
@@ -89,7 +93,11 @@ class DiffusionStageMixin:
             raise TypeError(f"{operator.value} is a {expected} operator, but received a {mode} payload.")
 
         contract_operators = getattr(self, "_stage_contract_operators", None)
-        if contract_operators is not None and operator not in contract_operators:
+        if (
+            contract_operators is not None
+            and operator not in contract_operators
+            and operator != stage_role.default_request_operator
+        ):
             raise ValueError(
                 f"Operator {operator.value!r} is not enabled for role {stage_role.value!r} "
                 f"in the configured execution mode."
@@ -153,7 +161,7 @@ class DiffusionStageMixin:
 
     def _diffusion_stage_role(self) -> DiffusionStageRole:
         """Resolve the role from the pipeline or its stage configuration."""
-        stage_role = getattr(self, "stage_role", None)
         od_config = getattr(self, "od_config", None)
+        stage_role = getattr(self, "stage_role", None) or getattr(od_config, "stage_role", None)
         model_stage = getattr(self, "model_stage", None) or getattr(od_config, "model_stage", None)
         return resolve_diffusion_stage_role(stage_role, model_stage)

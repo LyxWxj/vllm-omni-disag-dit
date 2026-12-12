@@ -33,29 +33,8 @@ def test_taomate_keeps_separate_scheduler_updates(monkeypatch):
     state.timesteps = torch.ones(1)
     states = [state]
     monkeypatch.setattr(runner_module, "set_forward_context", lambda **kw: nullcontext())
-    runner = SimpleNamespace(
-        pipeline=pipeline,
-        od_config=SimpleNamespace(
-            diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
-            parallel_config=SimpleNamespace(use_hsdp=False),
-            streaming_output=False,
-        ),
-        vllm_config=None,
-        state_cache={state.request_id: state},
-        _update_states=lambda _: (states, []),
-        _prepare_batch_inputs=lambda *_: (states, SimpleNamespace(states=states), []),
-        _prepare_output_for_transport=lambda output, _: output,
-        _attach_stepwise_metadata=lambda *_: None,
-        _maybe_send_stage_payload=lambda *_: None,
-        _update_states_after=lambda *_: None,
-    )
-    # Exercise the real batch builder; the fake only stands in for I/O plumbing.
-    runner._step_execution_batch = lambda states: runner_module.DiffusionModelRunner._step_execution_batch(
-        runner, states
-    )
-    output = runner_module.DiffusionModelRunner._execute_stepwise_core(
-        runner, SimpleNamespace(), record_output_peak_memory=False
-    )
+    runner = _runner(pipeline, states)
+    output = runner._execute_stepwise_core(SimpleNamespace(), record_output_peak_memory=False)
     assert state.step_index == 1
     assert output["ok"].result.error is None
     assert pipeline.calls == ["predict", "update", "decode"]
@@ -98,6 +77,25 @@ class _SamplingPipeline(_LegacyPipeline):
         return results
 
 
+def _runner(pipeline, states):
+    runner = object.__new__(runner_module.DiffusionModelRunner)
+    runner.pipeline = pipeline
+    runner.od_config = SimpleNamespace(
+        diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
+        parallel_config=SimpleNamespace(use_hsdp=False),
+        streaming_output=False,
+    )
+    runner.vllm_config = None
+    runner.state_cache = {state.request_id: state for state in states}
+    runner._update_states = lambda _: (states, [])
+    runner._prepare_batch_inputs = lambda *_: (states, SimpleNamespace(states=states), [])
+    runner._prepare_output_for_transport = lambda output, _: output
+    runner._attach_stepwise_metadata = lambda *_: None
+    runner._maybe_send_stage_payload = lambda *_: None
+    runner._update_states_after = lambda *_: None
+    return runner
+
+
 @pytest.mark.parametrize("sampler_owned", [False, True])
 def test_runner_dispatch_advances_once_and_decodes(monkeypatch, sampler_owned):
     pipeline = _SamplingPipeline() if sampler_owned else _LegacyPipeline()
@@ -110,30 +108,8 @@ def test_runner_dispatch_advances_once_and_decodes(monkeypatch, sampler_owned):
         state.latents = torch.zeros(1, 1)
         state.timesteps = torch.ones(1)
     monkeypatch.setattr(runner_module, "set_forward_context", lambda **kw: nullcontext())
-    runner = SimpleNamespace(
-        pipeline=pipeline,
-        od_config=SimpleNamespace(
-            diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
-            parallel_config=SimpleNamespace(use_hsdp=False),
-            streaming_output=False,
-        ),
-        vllm_config=None,
-        state_cache={s.request_id: s for s in states},
-        _execution_summary_enabled=lambda: False,
-        _update_states=lambda _: (states, []),
-        _prepare_batch_inputs=lambda *_: (states, SimpleNamespace(states=states), []),
-        _prepare_output_for_transport=lambda output, _: output,
-        _attach_stepwise_metadata=lambda *_: None,
-        _maybe_send_stage_payload=lambda *_: None,
-        _update_states_after=lambda *_: None,
-    )
-    # Exercise the real batch builder; the fake only stands in for I/O plumbing.
-    runner._step_execution_batch = lambda states: runner_module.DiffusionModelRunner._step_execution_batch(
-        runner, states
-    )
-    output = runner_module.DiffusionModelRunner._execute_stepwise_core(
-        runner, SimpleNamespace(), record_output_peak_memory=False
-    )
+    runner = _runner(pipeline, states)
+    output = runner._execute_stepwise_core(SimpleNamespace(), record_output_peak_memory=False)
     assert states[0].step_index == 1
     assert output["ok"].finished
     assert pipeline.calls == (["sample", "decode"] if sampler_owned else ["predict", "update", "decode"])

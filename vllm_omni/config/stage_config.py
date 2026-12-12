@@ -373,6 +373,7 @@ class DiffusionStageRole(str, Enum):
     - ``DENOISE_DECODE``: run the DiT denoise loop and VAE decode together (the
                               generation stage of E/G disaggregation).
     """
+
     ENCODE = "encode"
     DENOISE = "denoise"
     DECODE = "decode"
@@ -395,12 +396,15 @@ class DiffusionStageRole(str, Enum):
         """Return the request-level operator associated with this role."""
         return frozenset({self.default_request_operator})
 
-    def required_operators(self, *, step_execution: bool) -> frozenset[DiffusionStageOperator]:
+    def required_operators(
+        self, *, step_execution: bool, denoise_step_updates_state: bool = False
+    ) -> frozenset[DiffusionStageOperator]:
         """Return the execution contract required by this role and mode.
 
         ENCODE and DECODE remain request-shaped even when the global runner is
         configured for step execution because they are executed atomically by
-        the runner's request path.
+        the runner's request path. Sampler-owned steps update the latents and
+        progress within DENOISE_STEP.
         """
         if not step_execution or not self.allows(DiffusionStage.DENOISE):
             return frozenset({self.default_request_operator})
@@ -410,14 +414,10 @@ class DiffusionStageRole(str, Enum):
             if self.allows(DiffusionStage.DECODE)
             else DiffusionStageOperator.STEP_OUTPUT
         )
-        return frozenset(
-            {
-                DiffusionStageOperator.PREPARE_ENCODE,
-                DiffusionStageOperator.DENOISE_STEP,
-                DiffusionStageOperator.STEP_SCHEDULER,
-                terminal_operator,
-            }
-        )
+        operators = {DiffusionStageOperator.PREPARE_ENCODE, DiffusionStageOperator.DENOISE_STEP, terminal_operator}
+        if not denoise_step_updates_state:
+            operators.add(DiffusionStageOperator.STEP_SCHEDULER)
+        return frozenset(operators)
 
     @property
     def step_operators(self) -> frozenset[DiffusionStageOperator]:
