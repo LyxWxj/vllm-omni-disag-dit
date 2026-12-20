@@ -24,9 +24,20 @@ range, and a legacy chunk is not forced to produce a version at every step.
 The existing exact-token segmented interface remains separate; it is not
 silently converted into a paged attention view.
 
-Primary pools are allocated at model initialization. Runtime allocation and
-release transfer ownership of pages or slots inside those pools; they do not
-create and destroy the backing GPU tensors on every logical operation.
+The Worker-local layer storage representation is shared with the diffusion
+request cache. Each layer exposes K and V pages as
+`[blocks, tokens_per_block, heads, head_dim]` views. Flat token-slot views are
+available when their strides permit a zero-copy reshape. Native diffusion
+caches retain their backend-selected tensor layout and expose strided K/V
+views over the same allocation. Chunk-window and NoisyKV lifecycle policies
+continue to own their distinct block-table and version-slot mappings. The AR
+slot-write helper constructs and retains a flat view only when `Tensor.view`
+can preserve the allocation without copying.
+
+Primary pools use the shared layer-storage representation and are allocated at
+model initialization. Runtime allocation and release transfer ownership of
+pages or slots inside those pools; they do not create and destroy the backing
+GPU tensors on every logical operation.
 Backend-specific staging growth and model-private conditioning remain explicit.
 
 ## History lifecycle
@@ -103,10 +114,11 @@ topology, plus Same-Step and Session flows on the same four ranks.
 
 ## Scope and verification
 
-CPU regressions cover both real storage pools, retention through a fresh
-invocation, publication ownership, invalid/stale tasks, computation/consumer/
-history reclamation gates, transfer-wait retries, chunk boundaries, member row
-mapping, CausVid batch equivalence and failure isolation, and StagePool affinity.
+CPU regressions cover shared block and native strided storage views, both real
+cache pools, retention through a fresh invocation, publication ownership,
+invalid/stale tasks, computation/consumer/history reclamation gates,
+transfer-wait retries, chunk boundaries, member row mapping, CausVid batch
+equivalence and failure isolation, and StagePool affinity.
 CPU tests do not validate distributed NCCL ordering, real model quality,
 throughput or long-running stability.
 

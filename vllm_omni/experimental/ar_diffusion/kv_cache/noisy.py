@@ -12,6 +12,7 @@ from typing import Any, ClassVar
 import torch
 import torch.distributed as dist
 
+from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage, allocate_layer_storage
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import (
     PRIOR_HANDOFF_SLOT,
     Cell,
@@ -24,7 +25,7 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     union_wait_ready,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
-from vllm_omni.experimental.ar_diffusion.kv_cache.paged import allocate_kv_pool_with_views
+from vllm_omni.experimental.ar_diffusion.kv_cache.paged import flat_kv_pool_for_slot_writes
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedLayerInputs,
     _layer_idx_tensor,
@@ -109,18 +110,19 @@ class VersionPool:
         self.num_layers = num_layers
         self.layer_offset = layer_offset
         self.device = torch.device(device)
-        kv_pools, k_pools, v_pools = allocate_kv_pool_with_views(
+        self.storage: list[DiffusionKVBlockStorage] = allocate_layer_storage(
             num_blocks=capacity * chunk_blocks,
-            block_size=block_size,
+            tokens_per_block=block_size,
             num_layers=num_layers,
-            num_kv_heads=num_kv_heads,
+            num_heads=num_kv_heads,
             head_dim=head_size,
             dtype=dtype,
             device=device,
         )
-        self.kv_pools = kv_pools
-        self.k_pools = k_pools
-        self.v_pools = v_pools
+        self.kv_pools = [[layer.keys, layer.values] for layer in self.storage]
+        flat_pools = [flat_kv_pool_for_slot_writes(layer) for layer in self.storage]
+        self.k_pools = [keys for keys, _ in flat_pools]
+        self.v_pools = [values for _, values in flat_pools]
         self.free: list[list[int]] = [list(range(capacity - 1, -1, -1)) for _ in range(num_layers)]
         self.keys: dict[VersionKey, int] = {}
 
@@ -166,7 +168,7 @@ class VersionPool:
         layer = self.local_layer(key)
         start = slot * self.chunk_blocks
         end = start + num_blocks
-        return self.kv_pools[layer][0][start:end], self.kv_pools[layer][1][start:end]
+        return self.storage[layer].block_slice(start, end)
 
     def tensor_dict(self, key: VersionKey, num_blocks: int) -> dict[str, torch.Tensor]:
         k, v = self.kv_block_views(key, num_blocks)

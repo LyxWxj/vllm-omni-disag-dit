@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.request import RequestStatus
 
 from vllm_omni.diffusion.diffusion_kv.layout import build_kv_cache_tensor
+from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage, allocate_layer_storage
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec, ARDiffusionSegmentedKVSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import (
     KV_GATHER_ENV,
@@ -37,8 +38,8 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVCacheLifecy
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
     ChunkWindowManager,
     ChunkWindowSpec,
-    allocate_kv_pool_with_views,
     chunk_slot_mapping,
+    flat_kv_pool_for_slot_writes,
     pool_write_chunk,
     resident_block_ids,
     visible_window_blocks,
@@ -568,11 +569,12 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self.null_block_id = self.manager.block_pool.null_block.block_id
 
         # Allocate the per-layer paged K/V pools on the given device.
-        # Per layer, ``[k_cache, v_cache]`` -- separate allocations; see
-        # allocate_kv_pool_with_views for why they are not one tensor.
+        # Per layer, K and V use separate allocations while sharing the
+        # canonical diffusion block-storage representation.
         self._kv_pools: list[list[torch.Tensor]] = []
         self._k_pools: list[torch.Tensor] = []
         self._v_pools: list[torch.Tensor] = []
+        self._kv_storage: list[DiffusionKVBlockStorage] = []
         # reuse_history_staging: one contiguous (K, V) pair per layer, sized to the padded visible window this
         # cache admits and budgeted above, owned here next to the pools it stages from. Allocated outside any
         # capture and marked static, so compiled regions treat it as a stable input rather than a new tensor.
@@ -590,21 +592,27 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             self._kv_pools.clear()
             self._k_pools.clear()
             self._v_pools.clear()
+            self._kv_storage.clear()
             self.segmented_staging.clear()
             raise RuntimeError("AR-Diffusion segmented KV pool allocation failed on a worker") from error
 
     def _allocate_storage(self) -> None:
         if not self._allocate_tensors:
             return
-        self._kv_pools, self._k_pools, self._v_pools = allocate_kv_pool_with_views(
-            self.num_blocks_total,
-            self.block_size,
-            self.num_layers,
-            self.num_kv_heads,
-            self.head_size,
-            self.dtype,
-            self.device,
+        self._kv_storage = allocate_layer_storage(
+            num_blocks=self.num_blocks_total,
+            tokens_per_block=self.block_size,
+            num_layers=self.num_layers,
+            num_heads=self.num_kv_heads,
+            head_dim=self.head_size,
+            dtype=self.dtype,
+            device=self.device,
+            zero_block_ids=(0,),
         )
+        self._kv_pools = [[storage.keys, storage.values] for storage in self._kv_storage]
+        flat_pools = [flat_kv_pool_for_slot_writes(storage) for storage in self._kv_storage]
+        self._k_pools = [key_pool for key_pool, _ in flat_pools]
+        self._v_pools = [value_pool for _, value_pool in flat_pools]
         if self.history_staging_tokens and self.segmented_spec is None:
             self.history_staging = self._allocate_staging_layers(self.history_staging_tokens)
         if self.segmented_spec is not None:

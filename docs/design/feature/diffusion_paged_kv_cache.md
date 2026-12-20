@@ -69,6 +69,14 @@ The control plane describes and reserves logical sequences. The data plane
 installs the resulting snapshot on each Worker and runs the native attention
 backend.
 
+At the data-plane layer, native paged attention, AR-Diffusion, and NoisyKV
+share a layer-local K/V block representation. The canonical page view is
+`[blocks, tokens_per_block, heads, head_dim]`. Native backends keep their
+physical cache tensor and adopt strided K/V views over it. AR-Diffusion and
+NoisyKV use separate K and V pools. Their slot-write path may retain flat
+token-slot views when `Tensor.view` can preserve the allocation without
+copying. Their page-window and version-slot mappings remain backend-owned.
+
 ```mermaid
 flowchart LR
     subgraph CP[Control plane]
@@ -334,7 +342,8 @@ required.
 - Only strict Ulysses SP and the current two-branch CFG layout are supported;
   Ring, AllGather-KV, and independent Hunyuan KV contexts are not implemented.
 - Imported AR-to-DiT page transfer and cross-request canonical prefix caching
-  are follow-up integrations; `ar_diffusion_kv` is a separate contract.
+  are follow-up integrations. AR-Diffusion and NoisyKV use the shared K/V
+  storage representation through their existing execution contracts.
 - Quantized KV and CPU/DLO offload combinations are untested.
 - For a formal `paged_scheduler` request, missing native metadata or backend
   support is an explicit error, not a dense or SDPA fallback. The marked

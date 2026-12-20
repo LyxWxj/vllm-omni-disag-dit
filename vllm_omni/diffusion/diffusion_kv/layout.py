@@ -141,6 +141,15 @@ def adopt_kv_cache_layout(vllm_config: VllmConfig, kv_cache_config) -> KVCacheLa
     return KVCacheLayout[name]
 
 
+def is_diffusion_kv_layout_heads_first(vllm_config: VllmConfig) -> bool:
+    """Return whether native diffusion pages use ``[B, H, N, D]`` ordering."""
+    cache_config = getattr(vllm_config, "cache_config", None)
+    layout = getattr(cache_config, "kv_cache_layout", None)
+    resolved_layout = DEFAULT_DIFFUSION_KV_CACHE_LAYOUT if layout is None else KVCacheLayout[layout]
+    physical_axes = resolved_layout.layer_view_order
+    return physical_axes.index(1) < physical_axes.index(2)
+
+
 def build_kv_cache_tensor(
     spec: KVCacheSpec,
     num_blocks: int,

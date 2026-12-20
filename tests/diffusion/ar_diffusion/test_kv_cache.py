@@ -11,6 +11,7 @@ import pytest
 import torch
 from vllm.v1.request import RequestStatus
 
+from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage, allocate_layer_storage
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache import (
     ARDiffusionKVCache,
@@ -22,7 +23,10 @@ from vllm_omni.experimental.ar_diffusion.kv_cache import (
     build_kv_manager,
     compute_num_blocks,
 )
-from vllm_omni.experimental.ar_diffusion.kv_cache.paged import chunk_window_skipped_tokens
+from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
+    chunk_window_skipped_tokens,
+    flat_kv_pool_for_slot_writes,
+)
 
 BLOCK = 16
 
@@ -166,6 +170,79 @@ def test_paged_pool_layout_exposes_flat_slot_views():
     v_pools[0][2 * BLOCK + 5].fill_(11)
     assert torch.equal(key_cache[1, 3], k_pools[0][BLOCK + 3])
     assert torch.equal(value_cache[2, 5], v_pools[0][2 * BLOCK + 5])
+
+
+def test_shared_layer_storage_exposes_block_and_slot_views_without_copying():
+    (storage,) = allocate_layer_storage(
+        num_blocks=4,
+        tokens_per_block=BLOCK,
+        num_layers=1,
+        num_heads=4,
+        head_dim=8,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+        zero_block_ids=(0,),
+    )
+
+    assert isinstance(storage, DiffusionKVBlockStorage)
+    assert storage.keys.shape == storage.values.shape == (4, BLOCK, 4, 8)
+    flat_keys, flat_values = flat_kv_pool_for_slot_writes(storage)
+    assert storage.keys.untyped_storage().data_ptr() != storage.values.untyped_storage().data_ptr()
+    assert storage.keys.untyped_storage().data_ptr() == flat_keys.untyped_storage().data_ptr()
+    assert storage.values.untyped_storage().data_ptr() == flat_values.untyped_storage().data_ptr()
+    assert torch.count_nonzero(storage.keys[0]) == 0
+
+    flat_keys[BLOCK + 2].fill_(7)
+    flat_values[BLOCK + 3].fill_(11)
+    assert torch.equal(storage.keys[1, 2], flat_keys[BLOCK + 2])
+    assert torch.equal(storage.values[1, 3], flat_values[BLOCK + 3])
+
+
+def test_shared_storage_adopts_native_cache_as_strided_zero_copy_views():
+    native_cache = torch.arange(3 * 4 * BLOCK * 16, dtype=torch.float32).view(3, 4, BLOCK, 16)
+
+    storage = DiffusionKVBlockStorage.from_native_cache(native_cache, tokens_per_block=BLOCK, num_heads=4)
+
+    assert storage.native_cache is native_cache
+    assert storage.keys.shape == storage.values.shape == (3, BLOCK, 4, 8)
+    assert torch.equal(storage.keys[1, 5], native_cache[1, :, 5, :8])
+    assert torch.equal(storage.values[1, 5], native_cache[1, :, 5, 8:])
+    storage.keys[2, 3].fill_(-1)
+    assert torch.equal(native_cache[2, :, 3, :8], torch.full((4, 8), -1.0))
+    with pytest.raises(ValueError, match="cannot be used as an AR-Diffusion slot-write pool"):
+        flat_kv_pool_for_slot_writes(storage)
+
+
+@pytest.mark.parametrize("heads_first", [True, False])
+def test_shared_storage_adopts_split_native_kv_layouts(heads_first: bool):
+    shape = (2, 3, 4, BLOCK, 8) if heads_first else (2, 3, BLOCK, 4, 8)
+    native_cache = torch.arange(2 * 3 * 4 * BLOCK * 8, dtype=torch.float32).view(shape)
+
+    storage = DiffusionKVBlockStorage.from_native_cache(native_cache, tokens_per_block=BLOCK, num_heads=4)
+
+    expected_keys = native_cache[0].transpose(1, 2) if heads_first else native_cache[0]
+    expected_values = native_cache[1].transpose(1, 2) if heads_first else native_cache[1]
+    assert storage.native_cache is native_cache
+    assert storage.keys.shape == storage.values.shape == (3, BLOCK, 4, 8)
+    assert torch.equal(storage.keys, expected_keys)
+    assert torch.equal(storage.values, expected_values)
+
+
+@pytest.mark.parametrize("heads_first", [True, False])
+def test_shared_storage_uses_native_layout_when_head_and_block_axes_match(heads_first: bool):
+    native_cache = torch.arange(2 * 3 * 4 * 4 * 8, dtype=torch.float32).view(2, 3, 4, 4, 8)
+
+    storage = DiffusionKVBlockStorage.from_native_cache(
+        native_cache,
+        tokens_per_block=4,
+        num_heads=4,
+        native_heads_first=heads_first,
+    )
+
+    expected_keys = native_cache[0].transpose(1, 2) if heads_first else native_cache[0]
+    expected_values = native_cache[1].transpose(1, 2) if heads_first else native_cache[1]
+    assert torch.equal(storage.keys, expected_keys)
+    assert torch.equal(storage.values, expected_values)
 
 
 def test_key_and_value_caches_do_not_share_storage():
@@ -568,6 +645,13 @@ def test_pool_floor_is_branch_aware():
     a single-process run (both kv_branches) sizes for two. Scratch scales the same way."""
     one = _make_kv(local_branches=1)
     two = _make_kv(local_branches=2)
+
+    storage = one._kv_storage[0]
+    flat_keys, flat_values = one._k_pools[0], one._v_pools[0]
+    assert storage.keys is one._kv_pools[0][0]
+    assert storage.values is one._kv_pools[0][1]
+    assert storage.keys.untyped_storage().data_ptr() == flat_keys.untyped_storage().data_ptr()
+    assert storage.values.untyped_storage().data_ptr() == flat_values.untyped_storage().data_ptr()
 
     assert one.managed_num_blocks == 1 * (9 + 2) + 2  # 13
     assert two.managed_num_blocks == 2 * (9 + 2) + 2  # 24

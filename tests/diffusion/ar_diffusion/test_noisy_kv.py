@@ -91,6 +91,12 @@ def test_capacity_accepts_complete_schedule_budget(extra_bytes):
 
 def test_reset_all_releases_versions():
     cache = _cache()
+    layer_storage = cache.pool.storage[0]
+    flat_keys, flat_values = cache.pool.k_pools[0], cache.pool.v_pools[0]
+    assert layer_storage.keys is cache.pool.kv_pools[0][0]
+    assert layer_storage.values is cache.pool.kv_pools[0][1]
+    assert layer_storage.keys.untyped_storage().data_ptr() == flat_keys.untyped_storage().data_ptr()
+    assert layer_storage.values.untyped_storage().data_ptr() == flat_values.untyped_storage().data_ptr()
     state = NoisyKVState(cache)
     key = ("A", 0, 0, 0)
     cache.pool.alloc(key)
