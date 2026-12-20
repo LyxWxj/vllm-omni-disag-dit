@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """The AR-Diffusion Engine (AR-Diffusion)."""
 
 from __future__ import annotations
@@ -28,10 +29,10 @@ class ARDiffusionEngine(DiffusionEngine):
 
     Architecture note: in the multiproc setup the KV cache lives in the worker /
     runner process (GPU side), co-located with the model and KV tensors — so the
-    actual KV *body* is :class:`~vllm_omni.experimental.ar_diffusion.kv_cache.manager.ARDiffusionKVCache`, owned
-    by :class:`~vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner`. ``ARDiffusionEngine`` itself is the
-    thin selection / injection seam; it wires the AR-Diffusion executor → worker → runner
-    so capable pipelines run against runner-owned KV session state.
+    :class:`~vllm_omni.diffusion.diffusion_kv.manager.DiffusionKVCacheManager`
+    owns sequence allocation and session history. AR storage adapters supply
+    geometry and model-facing attention views to that manager. The runner binds
+    those views around each capable pipeline invocation.
     """
 
     #: Workers of this engine build the AR-Diffusion runner (unless the config

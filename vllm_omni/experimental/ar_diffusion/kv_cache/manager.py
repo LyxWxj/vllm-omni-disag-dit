@@ -1,18 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Engine-level KV cache orchestration for AR-Diffusion models.
-
-This is the *body* of AR-Diffusion's KV management: it owns a vLLM ``KVCacheManager`` (a
-single chunk-window group) and the per-request adapter lifecycle, and exposes the
-per-chunk operations a rollout needs — allocate, slot mapping, commit, window
-lookup, free. It lives in the model runner (worker / GPU side), co-located with
-the model and the KV tensors. The main-process ``ARDiffusionEngine`` only
-selects the engine and is otherwise thin.
-"""
+"""Worker-local AR geometry, storage and views over DiffusionKVCacheManager."""
 
 from __future__ import annotations
 
-import inspect
 import os
 from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -27,6 +18,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.request import RequestStatus
 
 from vllm_omni.diffusion.diffusion_kv.layout import build_kv_cache_tensor
+from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage, allocate_layer_storage
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec, ARDiffusionSegmentedKVSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import (
@@ -208,15 +200,19 @@ def build_kv_manager(
     *,
     enable_caching: bool = False,
 ) -> KVCacheManager:
-    """Build a ``KVCacheManager`` with a single KV cache group for ``spec``.
+    return _build_diffusion_kv_manager(
+        spec, layer_names, num_blocks, max_model_len, enable_caching=enable_caching
+    ).native_manager
 
-    Args:
-        spec: The chunk-window KV cache spec for the group.
-        layer_names: Attention layers sharing this group's block table.
-        num_blocks: Total physical blocks in the pool.
-        max_model_len: Upper bound on a request's sequence length.
-        enable_caching: Cross-request prefix caching (Phase 3); off in Phase 1.
-    """
+
+def _build_diffusion_kv_manager(
+    spec: ChunkWindowSpec,
+    layer_names: Sequence[str],
+    num_blocks: int,
+    max_model_len: int,
+    *,
+    enable_caching: bool = False,
+) -> DiffusionKVCacheManager:
     layer_names = list(layer_names)
     layer_config = ChunkWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
     group = KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer_config))
@@ -226,13 +222,13 @@ def build_kv_manager(
         kv_cache_tensors=tensors,
         kv_cache_groups=[group],
     )
-    kwargs = dict(max_model_len=max_model_len, hash_block_size=spec.block_size, enable_caching=enable_caching)
-    params = inspect.signature(KVCacheManager).parameters
-    if "scheduler_block_size" in params:
-        kwargs["scheduler_block_size"] = spec.block_size
-    if "max_num_batched_tokens" in params:
-        kwargs["max_num_batched_tokens"] = max_model_len
-    return KVCacheManager(config, **kwargs)
+    return DiffusionKVCacheManager(
+        config,
+        max_model_len=max_model_len,
+        scheduler_block_size=spec.block_size,
+        hash_block_size=spec.block_size,
+        enable_prefix_caching=enable_caching,
+    )
 
 
 @dataclass
@@ -343,7 +339,6 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             raise ValueError(f"cross_attention_lengths must be positive, got {invalid_cross}")
         self.device = device or torch.device("cpu")
         self._allocate_tensors = device is not None
-        self._adapters: dict[str, ARDiffusionRequestAdapter] = {}
         self._cross_sessions: dict[
             str,
             dict[str, dict[str, tuple[list[torch.Tensor], list[torch.Tensor]]]],
@@ -552,7 +547,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             )
 
         layer_names = [f"ar_diffusion.layer.{i}" for i in range(num_layers)]
-        self.manager = build_kv_manager(self.spec, layer_names, num_blocks, max_model_len)
+        self.cache_manager = _build_diffusion_kv_manager(self.spec, layer_names, num_blocks, max_model_len)
         self.managed_num_blocks = num_blocks
         self.num_blocks = num_blocks
         self.num_blocks_total = self.managed_num_blocks + self.scratch_num_blocks + self.superpage_private_pages
@@ -569,8 +564,6 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self.null_block_id = self.manager.block_pool.null_block.block_id
 
         # Allocate the per-layer paged K/V pools on the given device.
-        # Per layer, K and V use separate allocations while sharing the
-        # canonical diffusion block-storage representation.
         self._kv_pools: list[list[torch.Tensor]] = []
         self._k_pools: list[torch.Tensor] = []
         self._v_pools: list[torch.Tensor] = []
@@ -620,6 +613,14 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
                 self._allocate_segmented_staging(self.segmented_spec.initial_staging_tokens)
                 for _ in range(self.num_local_kv_branches)
             ]
+
+    @property
+    def manager(self) -> KVCacheManager:
+        return self.cache_manager.native_manager
+
+    @property
+    def _adapters(self) -> dict[str, ARDiffusionRequestAdapter]:
+        return cast(dict[str, ARDiffusionRequestAdapter], self.cache_manager.sequences)
 
     def _allocate_segmented_staging(self, tokens: int) -> SegmentedStaging:
         return SegmentedStaging(self._allocate_staging_layers(tokens), tokens)
@@ -697,7 +698,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         if request_id in self._adapters:
             raise RuntimeError(f"Duplicate segmented KV allocation {request_id!r}")
         adapter = ARDiffusionRequestAdapter(request_id, chunk_size=num_tokens)
-        self._adapters[request_id] = adapter
+        self.cache_manager.register_sequence(adapter)
         try:
             self.allocate_token_slots(adapter, num_tokens)
         except BaseException:
@@ -871,8 +872,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
     # -- request lifecycle ---------------------------------------------------
 
     def _require_current_adapter(self, adapter: ARDiffusionRequestAdapter) -> None:
-        if self._adapters.get(adapter.request_id) is not adapter:
-            raise RuntimeError(f"AR-Diffusion request {adapter.request_id!r} has no matching active adapter")
+        self.cache_manager.require_current_sequence(adapter)
 
     def begin_request(self, request_id: str, *, prefill_prefix_tokens: int = 0) -> ARDiffusionRequestAdapter:
         if request_id in self._adapters:
@@ -882,7 +882,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             chunk_size=self.spec.chunk_size,
             prefill_prefix_tokens=prefill_prefix_tokens,
         )
-        self._adapters[request_id] = adapter
+        self.cache_manager.register_sequence(adapter)
         _log.debug("AR-Diffusion begin_request: req=%s prefill=%d", request_id, prefill_prefix_tokens)
         return adapter
 
@@ -893,7 +893,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         has no additional per-call allocation to retire; the adapter remains
         installed until explicit history release, reset or close.
         """
-        self._require_current_adapter(owner)
+        self.cache_manager.require_current_sequence(owner)
 
     def release_history(self, owner: ARDiffusionRequestAdapter) -> None:
         """Release one branch/segment allocation after computation stops."""
@@ -905,8 +905,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             adapter.completed_chunks,
             self.manager.block_pool.get_num_free_blocks(),
         )
-        self.manager.free(adapter)
-        self._adapters.pop(adapter.request_id, None)
+        self.cache_manager.release_sequence(adapter)
 
     def end_request(self, adapter: ARDiffusionRequestAdapter) -> None:
         """Compatibility entry point for releasing an owner's entire history."""
@@ -933,17 +932,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
 
     def allocate_token_slots(self, adapter: ARDiffusionRequestAdapter, num_tokens: int) -> list[int]:
         """Allocate managed blocks for an in-flight video span without committing it."""
-        self._require_current_adapter(adapter)
-        if num_tokens <= 0:
-            raise ValueError(f"num_tokens must be positive, got {num_tokens}")
-        # vLLM clips slot allocation at max_model_len. Admit the entire
-        # in-flight span in compact storage coordinates, independent of the
-        # model's absolute frame positions.
-        self.manager.max_model_len = max(self.manager.max_model_len, adapter.num_computed_tokens + num_tokens)
-        blocks = self.manager.allocate_slots(adapter, num_new_tokens=num_tokens)
-        if blocks is None:
-            raise RuntimeError("AR-Diffusion KV pool exhausted while allocating paged attention slots")
-        return self.block_table(adapter)
+        return self.cache_manager.allocate_sequence(adapter, num_tokens)
 
     def block_table(self, adapter: ARDiffusionRequestAdapter) -> list[int]:
         self._require_current_adapter(adapter)
@@ -1005,11 +994,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self._require_current_adapter(adapter)
         _log.debug("AR-Diffusion commit: req=%s before=%d", adapter.request_id, adapter.completed_chunks)
         adapter.on_chunk_committed()
-        self.manager.remove_skipped_blocks(
-            adapter.request_id,
-            adapter.num_computed_tokens,
-            num_prompt_tokens=adapter.num_prompt_tokens,
-        )
+        self.cache_manager.publish_sequence(adapter)
         window_manager = cast(ChunkWindowManager, self.manager.coordinator.single_type_managers[0])
         adapter.compacted_tokens += window_manager.compact_block_table(adapter.request_id)
         _log.debug("AR-Diffusion commit: req=%s after=%d", adapter.request_id, adapter.completed_chunks)

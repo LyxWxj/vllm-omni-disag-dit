@@ -40,6 +40,43 @@ pages or slots inside those pools; they do not create and destroy the backing
 GPU tensors on every logical operation.
 Backend-specific staging growth and model-private conditioning remain explicit.
 
+## Shared cache manager
+
+`DiffusionKVCacheManager` owns sequence registration, block or slot allocation,
+retained-history registration, active-invocation ownership, LRU selection and
+release. The AR runner exposes that instance as `kv_cache_manager`.
+
+| Path | Allocation through the manager | History policy and attention view |
+| --- | --- | --- |
+| MoT prompt and CFG rows | `reserve_request` atomically reserves native vLLM sequence blocks | `publish_request` publishes stable prefixes and `DiffusionKVMetadata` describes worker rows |
+| AR frame window and sink | `register_sequence`, `allocate_sequence`, `publish_sequence`, `release_sequence` | `ChunkWindowManager` selects retained frames and compacts storage coordinates |
+| AR immutable segments | The same managed sequence operations, once per segment | `ARDiffusionSegmentedKVState` publishes complete segments and selects retained handles |
+| NoisyKV versions | `reserve_slot` and `release_slot` use `DiffusionKVSlotPolicy` | `NoisyKVState` selects versions by chunk, denoise step, layer, completion and last use |
+
+Window and segment branches use the manager's native vLLM block pool. NoisyKV
+uses layer-local fixed-capacity slots, with each slot covering contiguous blocks
+in `DiffusionKVBlockStorage`. Its transport and attention writers obtain slots
+through `VersionPool`, which delegates ownership to the shared manager.
+
+`get_or_create_history` registers and orders retained owners. The runner's
+`_sessions` and the Noisy cache's `_active_states` expose the manager's existing
+registries. `finish_request(owner)` preserves policy-selected history, and
+`release_history(owner)` releases the owner's storage. A failed transport wait
+keeps its history entry and slots available for a cleanup retry. Closing the
+manager retires registered histories, sequences and slots.
+
+`ARDiffusionKVCache` supplies model geometry, memory sizing, scratch and staging
+buffers, cross-attention storage and attention views. It delegates managed
+sequence allocation and ownership to `DiffusionKVCacheManager`. The model-facing
+`prepare` and `publish` operations and their typed task coordinates continue to
+belong to their execution backends. The common lifecycle protocols live in
+`diffusion/diffusion_kv/lifecycle.py`, with the experimental import path retained
+for existing consumers.
+
+The MoT manager runs in the Scheduler process and the AR manager runs in the
+Worker process. Each instance manages the pool for its execution path. Native
+MoT workers retain their existing metadata and tensor-installation boundary.
+
 ## History lifecycle
 
 `KVCacheLifecycle[OwnerT]` distinguishes request computation completion from
@@ -119,6 +156,10 @@ cache pools, retention through a fresh invocation, publication ownership,
 invalid/stale tasks, computation/consumer/history reclamation gates,
 transfer-wait retries, chunk boundaries, member row mapping, CausVid batch
 equivalence and failure isolation, and StagePool affinity.
+Manager regressions also cover MoT prefix publication through the common
+lifecycle, AR runner allocation routing, partial CFG-branch initialization
+rollback, window and segment history release, layer-local version-slot reuse,
+and retryable NoisyKV release through the shared manager.
 CPU tests do not validate distributed NCCL ordering, real model quality,
 throughput or long-running stability.
 

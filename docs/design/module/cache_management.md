@@ -9,6 +9,7 @@ owners:
 primary_code_paths:
   - vllm_omni/diffusion/cache/**
 related_code_paths:
+  - vllm_omni/diffusion/diffusion_kv/**
   - vllm_omni/diffusion/distributed/noisy_pipeline_parallel/**
   - vllm_omni/experimental/ar_diffusion/kv_cache/**
   - vllm_omni/core/**
@@ -40,6 +41,15 @@ while an earlier GPU step still reads it.
 Diffusion supplies worker attention specs to the native KV planner and uses
 its default grouping. Its model-config adapter declares that it does not use
 a registered model's custom `SupportsKVCacheGrouping` hook.
+
+`DiffusionKVCacheManager` owns MoT request reservation, AR incremental sequences
+and NoisyKV version slots through their allocation policies. Window and segment
+paths use native vLLM block ownership. Versioned paths use layer-local fixed
+slots over the shared `DiffusionKVBlockStorage` representation. Retained owners,
+active invocations and LRU selection are registered with this manager. Backend
+policies select visible frames, committed segments or step-specific versions and
+complete transport waits before storage is recycled. See the
+[shared AR cache manager contract](../feature/ar_diffusion_kv_backends.md#shared-cache-manager).
 
 ## Candidate invariants
 

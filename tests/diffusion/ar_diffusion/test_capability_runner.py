@@ -14,6 +14,7 @@ import torch
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
+from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
@@ -201,6 +202,7 @@ def make_runner(
     runner.od_config.ar_diffusion_kv_config = runner.ar_diffusion_kv_config
     runner.kv_cache = None
     runner.noisy_kv_cache = None
+    runner.kv_cache_manager = None
     runner._ar_diffusion_capability = None
     runner._ar_diffusion_noisy_kv_capability = None
     runner._ar_diffusion_kv_cache_spec = None
@@ -930,6 +932,8 @@ def test_worker_release_held_request_closes_segmented_kv_without_another_wave():
     runner = make_runner(pipeline, step_execution=True, preallocate=False)
     runner._ar_diffusion_capability = pipeline
     runner.kv_cache = cache = make_cache()
+    runner.kv_cache_manager = cache.cache_manager
+    runner._sessions = cache.cache_manager.histories
     free = cache.manager.block_pool.get_num_free_blocks()
     owner = make_state(cache, "held")
     runner._sessions["held"] = owner
@@ -959,6 +963,53 @@ def test_worker_release_held_request_closes_segmented_kv_without_another_wave():
     assert pipeline.closes == ["held"]
     assert not cache._adapters
     assert cache.manager.block_pool.get_num_free_blocks() == free
+
+
+def test_runner_routes_session_and_sequence_lifecycle_through_shared_manager(monkeypatch):
+    pipeline = CapablePipeline(dreamzero_like_spec())
+    runner = make_runner(pipeline)
+    manager = runner.kv_cache_manager
+    assert isinstance(manager, DiffusionKVCacheManager)
+    assert runner.kv_cache.cache_manager is manager
+    assert runner._sessions is manager.histories
+    assert runner.kv_cache._adapters is manager.sequences
+    free = manager.native_manager.block_pool.get_num_free_blocks()
+    allocations = []
+    allocate_sequence = manager.allocate_sequence
+
+    def record_allocation(sequence, num_tokens):
+        allocations.append((sequence.request_id, num_tokens))
+        return allocate_sequence(sequence, num_tokens)
+
+    monkeypatch.setattr(manager, "allocate_sequence", record_allocation)
+    state = commit_one_frame(runner, "world", POS)
+    commit_one_frame(runner, "world", NEG)
+    assert allocations == [("ar::world::positive", BLOCK), ("ar::world::negative", BLOCK)]
+    manager.finish_request("world")
+    assert len(manager.sequences) == 2
+    assert state.adapter(POS).completed_chunks == 1
+    assert state.adapter(NEG).completed_chunks == 1
+    runner.close_session("world")
+    assert not manager.histories
+    assert not manager.sequences
+    assert manager.native_manager.block_pool.get_num_free_blocks() == free
+
+
+def test_partial_session_creation_rolls_back_registered_branches(monkeypatch):
+    runner = make_runner(CapablePipeline(dreamzero_like_spec()))
+    manager = runner.kv_cache_manager
+    begin_request = runner.kv_cache.begin_request
+
+    def reject_negative(request_id):
+        if request_id.endswith("::negative"):
+            raise ValueError("failed branch initialization")
+        return begin_request(request_id)
+
+    monkeypatch.setattr(runner.kv_cache, "begin_request", reject_negative)
+    with pytest.raises(ValueError, match="failed branch initialization"):
+        runner._get_or_create_session("world")
+    assert not manager.sequences
+    assert not manager.histories
 
 
 @pytest.mark.parametrize("outcome", ["finished", "error", "exception"])

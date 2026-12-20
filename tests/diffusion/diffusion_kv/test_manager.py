@@ -8,6 +8,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVAdmissionError, DiffusionKVCacheManager
+from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVSlotPolicy
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVContext, DiffusionKVRequest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -65,6 +66,92 @@ def _manager(
         hash_block_size=BLOCK_SIZE,
         enable_prefix_caching=enable_prefix_caching,
     )
+
+
+def test_shared_lifecycle_publishes_mot_prefix_and_releases_all_cfg_rows():
+    manager = _manager(8, enable_prefix_caching=True)
+    requests = tuple(_request("cold", row, cache_token_ids=range(4)) for row in range(2))
+    free = manager.native_manager.block_pool.get_num_free_blocks()
+    assert manager.reserve_request("cold", requests) is not None
+    manager.finish_request("cold")
+    manager.release_history("cold")
+    assert not manager.has_request("cold")
+    assert manager.native_manager.block_pool.get_num_free_blocks() == free
+    warm = _request("warm", 0, cache_token_ids=range(4))
+    metadata = manager.reserve_request("warm", (warm,))
+    assert metadata.sequences[0].cached_prefix_len == 4
+    manager.close()
+
+
+def test_version_slot_policy_is_layer_local_and_reuses_released_blocks():
+    policy = DiffusionKVSlotPolicy(capacity=2, num_groups=2, blocks_per_slot=3)
+    manager = DiffusionKVCacheManager(slot_policy=policy)
+    first = manager.reserve_slot(("A", 0, 1, 0), group=0)
+    assert manager.reserve_slot(("A", 0, 1, 0), group=0) == first
+    assert manager.reserve_slot(("A", 0, 1, 1), group=1) == first
+    second = manager.reserve_slot(("B", 0, 1, 0), group=0)
+    assert second != first
+    assert policy.block_ids(first) == [0, 1, 2]
+    with pytest.raises(RuntimeError, match="exhausted"):
+        manager.reserve_slot(("C", 0, 1, 0), group=0)
+    manager.release_slot(("A", 0, 1, 0))
+    assert manager.reserve_slot(("C", 0, 1, 0), group=0) == first
+    assert ("A", 0, 1, 1) in policy.keys
+    manager.close()
+    manager.close()
+    assert not policy.keys
+    assert policy.free == [[1, 0], [1, 0]]
+
+
+def test_version_slot_policy_rejects_changing_resident_layer():
+    manager = DiffusionKVCacheManager(slot_policy=DiffusionKVSlotPolicy(capacity=1, num_groups=2, blocks_per_slot=1))
+    manager.reserve_slot("version", group=0)
+    with pytest.raises(ValueError, match="cannot change"):
+        manager.reserve_slot("version", group=1)
+    assert manager.slot_policy.free == [[], [0]]
+    manager.release_slot("version")
+    manager.release_slot("version")
+    assert manager.slot_policy.free == [[0], [0]]
+
+
+def test_native_request_cannot_collide_with_a_registered_streaming_sequence():
+    manager = _manager(8)
+    sequence = _request("world", 0)
+    manager.register_sequence(sequence)
+    with pytest.raises(ValueError, match="already allocated"):
+        manager.reserve_request("world", (sequence,))
+    manager.release_sequence(sequence)
+    assert manager.reserve_request("world", (sequence,)) is not None
+    with pytest.raises(ValueError, match="already active"):
+        manager.register_sequence(sequence)
+    manager.close()
+
+
+def test_streaming_sequence_rejects_stale_adapter_after_id_reuse():
+    manager = _manager(8)
+    old = _request("world", 0)
+    manager.register_sequence(old)
+    manager.allocate_sequence(old, 4)
+    manager.release_sequence(old)
+    current = _request("world", 0)
+    manager.register_sequence(current)
+    blocks = manager.allocate_sequence(current, 4)
+    with pytest.raises(RuntimeError, match="matching active adapter"):
+        manager.allocate_sequence(old, 4)
+    with pytest.raises(RuntimeError, match="matching active adapter"):
+        manager.release_sequence(old)
+    assert manager.native_manager.get_block_ids(current.request_id)[0] == blocks
+    manager.close()
+
+
+def test_version_manager_rejects_native_reservation_before_registering_state():
+    manager = DiffusionKVCacheManager(slot_policy=DiffusionKVSlotPolicy(capacity=1, num_groups=1, blocks_per_slot=1))
+    with pytest.raises(RuntimeError, match="version slots"):
+        manager.reserve_request("image", (_request("image", 0),))
+    with pytest.raises(RuntimeError, match="version slots"):
+        manager.register_sequence(_request("image", 0))
+    assert not manager.sequences
+    assert not manager.has_request("image")
 
 
 def test_successful_request_publishes_prefix_for_a_warm_hit() -> None:

@@ -149,6 +149,7 @@ def _bare_noisy_runner() -> ARDiffusionModelRunner:
     runner.ar_diffusion_kv_config = ARDiffusionKVConfig(enable=True)
     runner.kv_cache = None
     runner.noisy_kv_cache = _cache()
+    runner.kv_cache_manager = runner.noisy_kv_cache.cache_manager
     runner._ar_diffusion_capability = None
     runner._ar_diffusion_noisy_kv_capability = SimpleNamespace(bind_ar_diffusion_noisy_kv=lambda state: _NullCM(state))
     runner._ar_diffusion_kv_cache_spec = None

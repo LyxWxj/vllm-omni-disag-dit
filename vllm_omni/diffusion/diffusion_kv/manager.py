@@ -3,19 +3,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Hashable, Sequence
+from typing import TypeVar, cast
 
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.request import Request
 
 from vllm_omni.core.sched.utils import free_kv_blocks_in_physical_order
 from vllm_omni.diffusion.diffusion_kv.metadata import (
     DiffusionKVMetadata,
     DiffusionKVSequenceMetadata,
 )
+from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVHistory, DiffusionKVSequence, DiffusionKVSlotPolicy
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVRequest
+
+HistoryT = TypeVar("HistoryT", bound=DiffusionKVHistory)
 
 
 class DiffusionKVAdmissionError(ValueError):
@@ -23,46 +29,179 @@ class DiffusionKVAdmissionError(ValueError):
 
 
 class DiffusionKVCacheManager:
-    """Atomic public-request facade over native vLLM KVCacheManager."""
+    """Own diffusion request, sequence and retained-history KV allocations."""
 
     def __init__(
         self,
-        kv_cache_config: KVCacheConfig,
+        kv_cache_config: KVCacheConfig | None = None,
         *,
-        max_model_len: int,
-        scheduler_block_size: int,
-        hash_block_size: int,
+        max_model_len: int | None = None,
+        scheduler_block_size: int | None = None,
+        hash_block_size: int | None = None,
         max_in_flight_tokens: int | None = None,
         enable_prefix_caching: bool = False,
         prefix_caching_hash_algo: str = "sha256",
+        slot_policy: DiffusionKVSlotPolicy | None = None,
     ) -> None:
+        if (kv_cache_config is None) == (slot_policy is None):
+            raise ValueError("Provide exactly one of KVCacheConfig or slot_policy")
+        if slot_policy is not None:
+            max_model_len = 1 if max_model_len is None else max_model_len
+            scheduler_block_size = 1 if scheduler_block_size is None else scheduler_block_size
+            hash_block_size = 1 if hash_block_size is None else hash_block_size
+        if max_model_len is None or scheduler_block_size is None or hash_block_size is None:
+            raise ValueError("Native diffusion KV requires max_model_len, scheduler_block_size and hash_block_size")
         if max_model_len <= 0:
             raise ValueError(f"max_model_len must be positive, got {max_model_len}")
-        if kv_cache_config.num_blocks <= 0 or not kv_cache_config.kv_cache_groups:
+        if kv_cache_config is not None and (kv_cache_config.num_blocks <= 0 or not kv_cache_config.kv_cache_groups):
             raise ValueError("Diffusion KVCacheConfig must contain a positive block pool and at least one group")
         if scheduler_block_size <= 0 or hash_block_size <= 0:
             raise ValueError("scheduler_block_size and hash_block_size must be positive")
         if max_in_flight_tokens is not None and max_in_flight_tokens <= 0:
             raise ValueError(f"max_in_flight_tokens must be positive when provided, got {max_in_flight_tokens}")
+        if slot_policy is not None and enable_prefix_caching:
+            raise ValueError("Prefix caching requires native sequence blocks")
         self._hash_function = get_hash_fn_by_name(prefix_caching_hash_algo)
-        self.native_manager = KVCacheManager(
-            kv_cache_config=kv_cache_config,
-            max_model_len=max_model_len,
-            scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
-            max_in_flight_tokens=max_in_flight_tokens,
-            enable_caching=enable_prefix_caching,
+        self._native_manager = (
+            KVCacheManager(
+                kv_cache_config=kv_cache_config,
+                max_model_len=max_model_len,
+                scheduler_block_size=scheduler_block_size,
+                hash_block_size=hash_block_size,
+                max_in_flight_tokens=max_in_flight_tokens,
+                enable_caching=enable_prefix_caching,
+            )
+            if kv_cache_config is not None
+            else None
         )
+        self._slot_policy = slot_policy
         self.max_model_len = max_model_len
         self.hash_block_size = hash_block_size
         self.enable_prefix_caching = enable_prefix_caching
-        # Native vLLM may reserve a null block, so an idle BlockPool does not
-        # necessarily report ``kv_cache_config.num_blocks`` free blocks.
-        self._empty_pool_num_free_blocks = self.native_manager.block_pool.get_num_free_blocks()
+        self._empty_pool_num_free_blocks = (
+            self._native_manager.block_pool.get_num_free_blocks() if self._native_manager is not None else 0
+        )
         self._requests: dict[str, tuple[DiffusionKVRequest, ...]] = {}
         self._metadata: dict[str, DiffusionKVMetadata] = {}
         self._internal_request_ids: set[str] = set()
         self._next_allocation_generation = 1
+        self.sequences: dict[str, DiffusionKVSequence] = {}
+        self.histories: OrderedDict[str, DiffusionKVHistory] = OrderedDict()
+        self.active_histories: dict[str, DiffusionKVHistory] = {}
+
+    @property
+    def native_manager(self) -> KVCacheManager:
+        if self._native_manager is None:
+            raise RuntimeError("This diffusion KV manager uses version slots")
+        return self._native_manager
+
+    @property
+    def slot_policy(self) -> DiffusionKVSlotPolicy:
+        if self._slot_policy is None:
+            raise RuntimeError("This diffusion KV manager uses native sequence blocks")
+        return self._slot_policy
+
+    def register_sequence(self, sequence: DiffusionKVSequence) -> None:
+        if self._native_manager is None:
+            raise RuntimeError("This diffusion KV manager uses version slots")
+        if sequence.request_id in self.sequences or sequence.request_id in self._internal_request_ids:
+            raise ValueError(f"Diffusion KV request ID {sequence.request_id!r} is already active")
+        self.sequences[sequence.request_id] = sequence
+
+    def require_current_sequence(self, sequence: DiffusionKVSequence) -> None:
+        if self.sequences.get(sequence.request_id) is not sequence:
+            raise RuntimeError(f"Diffusion KV request {sequence.request_id!r} has no matching active adapter")
+
+    def allocate_sequence(self, sequence: DiffusionKVSequence, num_tokens: int) -> list[int]:
+        self.require_current_sequence(sequence)
+        if num_tokens <= 0:
+            raise ValueError(f"num_tokens must be positive, got {num_tokens}")
+        native = self.native_manager
+        native.max_model_len = max(native.max_model_len, sequence.num_computed_tokens + num_tokens)
+        blocks = native.allocate_slots(cast(Request, sequence), num_new_tokens=num_tokens)
+        if blocks is None:
+            raise RuntimeError("AR-Diffusion KV pool exhausted while allocating paged attention slots")
+        return list(native.get_block_ids(sequence.request_id)[0])
+
+    def publish_sequence(self, sequence: DiffusionKVSequence) -> None:
+        self.require_current_sequence(sequence)
+        self.native_manager.remove_skipped_blocks(
+            sequence.request_id, sequence.num_computed_tokens, num_prompt_tokens=sequence.num_prompt_tokens
+        )
+
+    def release_sequence(self, sequence: DiffusionKVSequence) -> None:
+        self.require_current_sequence(sequence)
+        self.native_manager.free(cast(Request, sequence))
+        del self.sequences[sequence.request_id]
+
+    def reserve_slot(self, key: Hashable, *, group: int) -> int:
+        return self.slot_policy.allocate(key, group)
+
+    def release_slot(self, key: Hashable) -> None:
+        self.slot_policy.release(key)
+
+    def get_or_create_history(
+        self,
+        owner: str,
+        create: Callable[[], HistoryT],
+        *,
+        capacity: int | None = None,
+        evict: Callable[[str], None] | None = None,
+    ) -> HistoryT:
+        if not owner or owner in self._requests:
+            raise ValueError(f"Invalid or already allocated diffusion KV history owner {owner!r}")
+        if capacity is not None and capacity <= 0:
+            raise ValueError("Diffusion KV history capacity must be positive")
+        history = self.histories.get(owner)
+        if history is None:
+            while capacity is not None and len(self.histories) >= capacity:
+                oldest = next(iter(self.histories))
+                if oldest in self.active_histories:
+                    raise RuntimeError("Cannot evict an active diffusion KV history")
+                (evict or self.release_history)(oldest)
+                if oldest in self.histories:
+                    raise RuntimeError("Diffusion KV eviction did not release its history")
+            history = create()
+            self.histories[owner] = history
+        self.histories.move_to_end(owner)
+        return cast(HistoryT, history)
+
+    def activate_history(self, owner: str, history: DiffusionKVHistory) -> None:
+        if not owner or owner in self._requests:
+            raise ValueError(f"Invalid or already allocated diffusion KV history owner {owner!r}")
+        if owner in self.active_histories:
+            raise RuntimeError(f"Noisy KV owner {owner!r} already has an active request")
+        self.histories[owner] = history
+        self.active_histories[owner] = history
+
+    def deactivate_history(self, owner: str, history: DiffusionKVHistory) -> None:
+        active = self.active_histories.get(owner)
+        if active is not None and active is not history:
+            raise RuntimeError(f"Noisy KV owner {owner!r} is active in another state")
+        self.active_histories.pop(owner, None)
+
+    def forget_history(self, owner: str, history: DiffusionKVHistory) -> None:
+        self.deactivate_history(owner, history)
+        if self.histories.get(owner) is history:
+            del self.histories[owner]
+
+    def finish_request(self, owner: str) -> None:
+        if owner in self._requests:
+            self.publish_request(owner)
+        else:
+            history = self.histories.get(owner)
+            if history is not None:
+                history.finish_request(owner)
+
+    def release_history(self, owner: str) -> None:
+        history = self.histories.get(owner)
+        if history is None:
+            self.free_request(owner)
+            return
+        if owner in self.active_histories:
+            history.finish_request(owner)
+        history.release_history(owner)
+        self.forget_history(owner, history)
 
     def _prepare_block_hashes(self, requests: Sequence[DiffusionKVRequest]) -> None:
         if not self.enable_prefix_caching:
@@ -156,9 +295,11 @@ class DiffusionKVCacheManager:
     ) -> DiffusionKVMetadata | None:
         """Reserve all CFG sequences or roll back the complete public request."""
 
+        if self._native_manager is None:
+            raise RuntimeError("This diffusion KV manager uses version slots")
         if not public_request_id:
             raise ValueError("public_request_id must be non-empty")
-        if public_request_id in self._requests:
+        if public_request_id in self._requests or public_request_id in self.histories:
             raise ValueError(f"Diffusion KV request {public_request_id!r} is already allocated")
         requests = tuple(kv_requests)
         if not requests:
@@ -174,7 +315,7 @@ class DiffusionKVCacheManager:
             )
         if len(internal_ids) != len(set(internal_ids)):
             raise ValueError(f"Diffusion KV internal request IDs must be unique, got {internal_ids}")
-        conflicts = self._internal_request_ids.intersection(internal_ids)
+        conflicts = (self._internal_request_ids | self.sequences.keys()).intersection(internal_ids)
         if conflicts:
             raise ValueError(f"Diffusion KV internal request IDs are already allocated: {sorted(conflicts)}")
         for request in requests:
@@ -187,7 +328,7 @@ class DiffusionKVCacheManager:
                 )
 
         self._prepare_block_hashes(requests)
-        hit_results = [self.native_manager.get_computed_blocks(request) for request in requests]
+        hit_results = [self.native_manager.get_computed_blocks(cast(Request, request)) for request in requests]
         cached_prefix_len = min(result[1] for result in hit_results)
         computed_blocks = [
             self._clip_computed_blocks(
@@ -224,7 +365,7 @@ class DiffusionKVCacheManager:
         try:
             for request, request_computed_blocks in zip(requests, computed_blocks, strict=True):
                 blocks = self.native_manager.allocate_slots(
-                    request,
+                    cast(Request, request),
                     num_new_tokens=request.seq_len - cached_prefix_len,
                     num_new_computed_tokens=cached_prefix_len,
                     new_computed_blocks=request_computed_blocks,
@@ -280,7 +421,7 @@ class DiffusionKVCacheManager:
                 len(request.block_hashes) * self.hash_block_size,
             )
             if publishable_prefix_len > 0:
-                self.native_manager.cache_blocks(request, publishable_prefix_len)
+                self.native_manager.cache_blocks(cast(Request, request), publishable_prefix_len)
 
     def get_metadata(self, public_request_id: str) -> DiffusionKVMetadata:
         try:
@@ -292,7 +433,7 @@ class DiffusionKVCacheManager:
         requests = self._requests.pop(public_request_id, ())
         self._metadata.pop(public_request_id, None)
         for request in reversed(requests):
-            free_kv_blocks_in_physical_order(self.native_manager, request)
+            free_kv_blocks_in_physical_order(self.native_manager, cast(Request, request))
             request.num_computed_tokens = 0
             request.shared_prefix_boundary = 0
             self._internal_request_ids.discard(request.request_id)
@@ -300,9 +441,16 @@ class DiffusionKVCacheManager:
     def close(self) -> None:
         for public_request_id in tuple(self._requests):
             self.free_request(public_request_id)
+        for owner in tuple(self.histories):
+            self.release_history(owner)
+        for sequence in tuple(self.sequences.values()):
+            self.release_sequence(sequence)
+        if self._slot_policy is not None:
+            for key in tuple(self._slot_policy.keys):
+                self.release_slot(key)
 
     def _rollback(self, requests: Sequence[DiffusionKVRequest]) -> None:
         for request in reversed(requests):
-            free_kv_blocks_in_physical_order(self.native_manager, request)
+            free_kv_blocks_in_physical_order(self.native_manager, cast(Request, request))
             request.num_computed_tokens = 0
             request.shared_prefix_boundary = 0

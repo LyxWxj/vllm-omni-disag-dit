@@ -160,15 +160,20 @@ worker session.
 ## KV ownership and capacity
 
 The storage boundary `KVCacheLifecycle[OwnerT]` separates finishing a compute
-request from releasing retained history. Legacy owners are session/branch
-adapters, not individual service request IDs. `ARDiffusionKVCache.finish_request`
-validates the owner and preserves its window/segment history; the successful
-request or emitted-chunk boundary in the runner calls it through
-`ARDiffusionKVState.finish_request`. Session close/reset and segment eviction
-use `release_history` to return pages to the existing pool. The old
-`end_request` method remains a compatibility entry point for full release.
-These operations do not add per-step synchronization or change history policy,
-layout, capacity, or model sampling.
+request from releasing retained history. `DiffusionKVCacheManager` owns the AR
+runner's session registry, sequence allocations and LRU selection. The runner
+calls its `finish_request(session_id)` at a successful request or emitted-chunk
+boundary, and `release_history(session_id)` on close, reset or eviction. Model
+hooks run through the runner's release callback.
+
+`ARDiffusionKVState` implements the per-session policy. Its branch adapters and
+immutable segments allocate and release native vLLM blocks through the same
+manager. `ARDiffusionKVCache` supplies storage geometry and views. NoisyKV
+registers its invocation owners and allocates layer-local version slots through
+the manager. Transport waits complete before a policy returns slots. Failed
+waits preserve the owner's registration and storage for cleanup retry. The
+[shared manager contract](ar_diffusion_kv_backends.md#shared-cache-manager)
+describes the common interfaces and backend-specific responsibilities.
 
 `ARDiffusionKVCacheSpec` is the pipeline-owned immutable geometry contract. It
 declares:

@@ -8,12 +8,13 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
 from vllm_omni.diffusion.distributed.member_batch import ExecutionBatch
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import cfg_step_replicas
@@ -41,6 +42,7 @@ from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickReq
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.v1.attention.backend import MultipleOf
 
 logger = init_logger(__name__)
@@ -152,11 +154,12 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
     _WARMUP_SID = "__ardiffusion_warmup__"
     _chunk_step_grouping = True
 
-    def __init__(self, vllm_config: object, od_config: OmniDiffusionConfig, device: torch.device) -> None:
+    def __init__(self, vllm_config: VllmConfig, od_config: OmniDiffusionConfig, device: torch.device) -> None:
         super().__init__(vllm_config, od_config, device)
         self.ar_diffusion_kv_config = resolve_ar_diffusion_kv_config(od_config)
         self.kv_cache: ARDiffusionKVCache | None = None
         self.noisy_kv_cache: NoisyKVCache | None = None
+        self.kv_cache_manager: DiffusionKVCacheManager | None = None
         self._ar_diffusion_capability: SupportsARDiffusionPipeline | None = None
         self._ar_diffusion_noisy_kv_capability: SupportsARDiffusionNoisyKV | None = None
         self._ar_diffusion_kv_cache_spec: ARDiffusionKVCacheSpec | None = None
@@ -282,6 +285,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             layer_offset=layer_offset,
             blocks_per_rank=blocks_per_rank,
         )
+        self.kv_cache_manager = self.noisy_kv_cache.cache_manager
         logger.info(
             "AR-Diffusion noisy KV: capacity=%d reserved_bytes=%d layers=%d H=%d G=%d R=%d S=%d K=%d",
             self.noisy_kv_cache.capacity,
@@ -379,6 +383,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             agree_staging_allocation=self._agree_segmented_allocation,
             device=self.device,
         )
+        self.kv_cache_manager = self.kv_cache.cache_manager
+        self._sessions = cast(OrderedDict[str, ARDiffusionKVState], self.kv_cache_manager.histories)
         self._session_capacity = self.kv_cache.session_capacity
         logger.info(
             "AR-Diffusion KV cache: blocks=%d layers=%d local_kv_heads=%d head_size=%d "
@@ -405,16 +411,20 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
     def _new_session_state(self, session_id: str) -> ARDiffusionKVState:
         if self.kv_cache is None or self._ar_diffusion_kv_cache_spec is None:
             raise RuntimeError("AR-Diffusion session requested before KV cache initialization")
-        adapters = {
-            kv_branch.name: self.kv_cache.begin_request(f"ar::{session_id}::{kv_branch.name}")
-            for kv_branch in self._ar_diffusion_kv_cache_spec.kv_branches
-        }
-        return ARDiffusionKVState(
-            self.kv_cache,
-            session_id,
-            adapters,
-            num_layers=self._ar_diffusion_kv_cache_spec.num_layers,
-        )
+        with ExitStack() as rollback:
+            adapters = {}
+            for kv_branch in self._ar_diffusion_kv_cache_spec.kv_branches:
+                adapter = self.kv_cache.begin_request(f"ar::{session_id}::{kv_branch.name}")
+                rollback.callback(self.kv_cache.release_history, adapter)
+                adapters[kv_branch.name] = adapter
+            state = ARDiffusionKVState(
+                self.kv_cache,
+                session_id,
+                adapters,
+                num_layers=self._ar_diffusion_kv_cache_spec.num_layers,
+            )
+            rollback.pop_all()
+            return state
 
     def _release_session(
         self,
@@ -425,11 +435,12 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         suppress_errors: bool = False,
     ) -> None:
         """One release path for reset, close, eviction, and failed forwards."""
-        state = self._sessions.pop(session_id, None)
+        state = self._sessions.get(session_id)
         errors: list[Exception] = []
         if state is not None:
             try:
-                state.release_history(session_id)
+                assert self.kv_cache is not None
+                self.kv_cache.cache_manager.release_history(session_id)
             except Exception as exc:  # noqa: BLE001 - notify the pipeline even if pool cleanup fails
                 errors.append(exc)
         capability = self._ar_diffusion_capability
@@ -481,15 +492,14 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             raise
 
     def _get_or_create_session(self, session_id: str) -> ARDiffusionKVState:
-        state = self._sessions.get(session_id)
-        if state is None:
-            while len(self._sessions) >= self._session_capacity:
-                oldest = next(iter(self._sessions))
-                self._release_session(oldest, reset_model=False, reason="lru_eviction")
-            state = self._new_session_state(session_id)
-            self._sessions[session_id] = state
-        self._sessions.move_to_end(session_id)
-        return state
+        if self.kv_cache_manager is None:
+            raise RuntimeError("AR-Diffusion session requested before KV cache initialization")
+        return self.kv_cache_manager.get_or_create_history(
+            session_id,
+            lambda: self._new_session_state(session_id),
+            capacity=self._session_capacity,
+            evict=partial(self._release_session, reset_model=False, reason="lru_eviction"),
+        )
 
     @staticmethod
     def _request_session(
@@ -533,7 +543,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 yield
             if synchronize:
                 current_omni_platform.synchronize()
-                state.finish_request(session_id)
+                assert self.kv_cache_manager is not None
+                self.kv_cache_manager.finish_request(session_id)
         except ARDiffusionRequestRejectedError:
             # Admission rejection is guaranteed to occur before any session or
             # KV mutation, so retain the paid-for history for a corrected retry.
@@ -838,7 +849,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 # itself rather than leave cleanup to the scheduler's next cycle.
                 current_omni_platform.synchronize()
                 if not errored:
-                    self._sessions[session_id].finish_request(session_id)
+                    assert self.kv_cache_manager is not None
+                    self.kv_cache_manager.finish_request(session_id)
         except Exception:
             self._fail_closed_stepwise(request_id)
             raise

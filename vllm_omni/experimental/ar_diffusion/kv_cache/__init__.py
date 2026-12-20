@@ -1,15 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""AR-Diffusion engine-level KV cache helpers.
-
-Thin glue over vLLM's paged KV stack (``KVCacheManager`` / ``BlockPool`` /
-``SlidingWindowManager``), used by the AR-Diffusion Engine to manage KV for
-AR-diffusion models.
-
-Layout: ``config`` (public knob) · ``paged`` (engine-generic paging mechanics +
-chunk-window eviction spec) · ``manager`` (the ARDiffusionKVCache orchestrator + its
-request adapter / pool builders) · ``state`` (the model-facing ARDiffusionKVState bridge).
-"""
+"""AR storage and attention views managed through DiffusionKVCacheManager."""
 
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
