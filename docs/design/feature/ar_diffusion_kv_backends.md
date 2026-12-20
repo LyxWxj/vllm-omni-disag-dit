@@ -30,9 +30,9 @@ request cache. Each layer exposes K and V pages as
 available when their strides permit a zero-copy reshape. Native diffusion
 caches retain their backend-selected tensor layout and expose strided K/V
 views over the same allocation. Chunk-window and NoisyKV lifecycle policies
-continue to own their distinct block-table and version-slot mappings. The AR
-slot-write helper constructs and retains a flat view only when `Tensor.view`
-can preserve the allocation without copying.
+continue to own their distinct block-table and version-slot mappings.
+`DiffusionKVBlockStorage.slot_views` supplies the flat views for AR and NoisyKV
+writers. Native views use the backend's resolved layout.
 
 Primary pools use the shared layer-storage representation and are allocated at
 model initialization. Runtime allocation and release transfer ownership of
@@ -44,7 +44,8 @@ Backend-specific staging growth and model-private conditioning remain explicit.
 
 `DiffusionKVCacheManager` owns sequence registration, block or slot allocation,
 retained-history registration, active-invocation ownership, LRU selection and
-release. The AR runner exposes that instance as `kv_cache_manager`.
+release. MoT and AR sequences share one ID registry. The AR runner exposes the
+manager as `kv_cache_manager`.
 
 | Path | Allocation through the manager | History policy and attention view |
 | --- | --- | --- |

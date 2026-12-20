@@ -136,7 +136,6 @@ class DiffusionPagedAttentionLayerAdapter(AttentionLayerBase):
         self.softmax_scale = float(layer.softmax_scale)
         self.attn_backend = attn_backend
         self._native_kv_heads_first = is_diffusion_kv_layout_heads_first(vllm_config)
-        self._kv_cache: torch.Tensor | None = None
         self.kv_storage: DiffusionKVBlockStorage | None = None
         # Native attention backends consume either device tensors or host
         # scalar copies of these scales. The paged diffusion path is currently
@@ -155,11 +154,10 @@ class DiffusionPagedAttentionLayerAdapter(AttentionLayerBase):
 
     @property
     def kv_cache(self) -> torch.Tensor | None:
-        return self._kv_cache
+        return self.kv_storage.native_cache if self.kv_storage is not None else None
 
     @kv_cache.setter
     def kv_cache(self, cache: torch.Tensor | None) -> None:
-        self._kv_cache = cache
         self.kv_storage = (
             DiffusionKVBlockStorage.from_native_cache(
                 cache,
@@ -167,7 +165,7 @@ class DiffusionPagedAttentionLayerAdapter(AttentionLayerBase):
                 num_heads=self.num_kv_heads,
                 native_heads_first=self._native_kv_heads_first,
             )
-            if isinstance(cache, torch.Tensor)
+            if cache is not None
             else None
         )
 

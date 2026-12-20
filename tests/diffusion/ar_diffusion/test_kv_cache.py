@@ -25,7 +25,6 @@ from vllm_omni.experimental.ar_diffusion.kv_cache import (
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
     chunk_window_skipped_tokens,
-    flat_kv_pool_for_slot_writes,
 )
 
 BLOCK = 16
@@ -186,7 +185,7 @@ def test_shared_layer_storage_exposes_block_and_slot_views_without_copying():
 
     assert isinstance(storage, DiffusionKVBlockStorage)
     assert storage.keys.shape == storage.values.shape == (4, BLOCK, 4, 8)
-    flat_keys, flat_values = flat_kv_pool_for_slot_writes(storage)
+    flat_keys, flat_values = storage.slot_views()
     assert storage.keys.untyped_storage().data_ptr() != storage.values.untyped_storage().data_ptr()
     assert storage.keys.untyped_storage().data_ptr() == flat_keys.untyped_storage().data_ptr()
     assert storage.values.untyped_storage().data_ptr() == flat_values.untyped_storage().data_ptr()
@@ -201,7 +200,9 @@ def test_shared_layer_storage_exposes_block_and_slot_views_without_copying():
 def test_shared_storage_adopts_native_cache_as_strided_zero_copy_views():
     native_cache = torch.arange(3 * 4 * BLOCK * 16, dtype=torch.float32).view(3, 4, BLOCK, 16)
 
-    storage = DiffusionKVBlockStorage.from_native_cache(native_cache, tokens_per_block=BLOCK, num_heads=4)
+    storage = DiffusionKVBlockStorage.from_native_cache(
+        native_cache, tokens_per_block=BLOCK, num_heads=4, native_heads_first=True
+    )
 
     assert storage.native_cache is native_cache
     assert storage.keys.shape == storage.values.shape == (3, BLOCK, 4, 8)
@@ -210,37 +211,23 @@ def test_shared_storage_adopts_native_cache_as_strided_zero_copy_views():
     storage.keys[2, 3].fill_(-1)
     assert torch.equal(native_cache[2, :, 3, :8], torch.full((4, 8), -1.0))
     with pytest.raises(ValueError, match="cannot be used as an AR-Diffusion slot-write pool"):
-        flat_kv_pool_for_slot_writes(storage)
+        storage.slot_views()
 
 
 @pytest.mark.parametrize("heads_first", [True, False])
-def test_shared_storage_adopts_split_native_kv_layouts(heads_first: bool):
-    shape = (2, 3, 4, BLOCK, 8) if heads_first else (2, 3, BLOCK, 4, 8)
-    native_cache = torch.arange(2 * 3 * 4 * BLOCK * 8, dtype=torch.float32).view(shape)
-
-    storage = DiffusionKVBlockStorage.from_native_cache(native_cache, tokens_per_block=BLOCK, num_heads=4)
-
-    expected_keys = native_cache[0].transpose(1, 2) if heads_first else native_cache[0]
-    expected_values = native_cache[1].transpose(1, 2) if heads_first else native_cache[1]
-    assert storage.native_cache is native_cache
-    assert storage.keys.shape == storage.values.shape == (3, BLOCK, 4, 8)
-    assert torch.equal(storage.keys, expected_keys)
-    assert torch.equal(storage.values, expected_values)
-
-
-@pytest.mark.parametrize("heads_first", [True, False])
-def test_shared_storage_uses_native_layout_when_head_and_block_axes_match(heads_first: bool):
-    native_cache = torch.arange(2 * 3 * 4 * 4 * 8, dtype=torch.float32).view(2, 3, 4, 4, 8)
+@pytest.mark.parametrize("block_size", [4, BLOCK])
+def test_shared_storage_adopts_split_native_kv_layouts(heads_first: bool, block_size: int):
+    shape = (2, 3, 4, block_size, 8) if heads_first else (2, 3, block_size, 4, 8)
+    native_cache = torch.arange(2 * 3 * 4 * block_size * 8, dtype=torch.float32).view(shape)
 
     storage = DiffusionKVBlockStorage.from_native_cache(
-        native_cache,
-        tokens_per_block=4,
-        num_heads=4,
-        native_heads_first=heads_first,
+        native_cache, tokens_per_block=block_size, num_heads=4, native_heads_first=heads_first
     )
 
     expected_keys = native_cache[0].transpose(1, 2) if heads_first else native_cache[0]
     expected_values = native_cache[1].transpose(1, 2) if heads_first else native_cache[1]
+    assert storage.native_cache is native_cache
+    assert storage.keys.shape == storage.values.shape == (3, block_size, 4, 8)
     assert torch.equal(storage.keys, expected_keys)
     assert torch.equal(storage.values, expected_values)
 

@@ -376,6 +376,7 @@ def test_shared_cache_new_state_continuation_reads_and_replaces_history():
     assert cache.pool.has(("session", 1, 1, 0))
     NoisyKVState(cache).release_history("session")
     assert not cache.pool.keys and not cache._retained_history
+    assert not cache.cache_manager.histories
 
 
 def test_noisy_release_preserves_other_session_and_retryable_receive():

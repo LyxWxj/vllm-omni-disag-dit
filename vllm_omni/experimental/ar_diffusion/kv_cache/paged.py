@@ -26,7 +26,7 @@ import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage, allocate_layer_storage
+from vllm_omni.diffusion.diffusion_kv.storage import allocate_layer_storage
 
 # ── Slot mapping ────────────────────────────────────────────────────────────
 
@@ -86,25 +86,6 @@ def resident_block_ids(block_ids: Sequence[int], null_block_id: int) -> list[int
 # ── Pool I/O (allocate / write) ─────────────────────────────────────────────
 
 
-def flat_kv_pool_for_slot_writes(storage: DiffusionKVBlockStorage) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return AR-Diffusion's zero-copy flat slot-write views.
-
-    Native packed caches remain owned by their attention backend. AR-Diffusion
-    allocates separate K/V pages, so a successful ``view`` preserves the
-    independent pool allocations and the existing flat-slot write contract.
-    """
-    if storage.native_cache is not None:
-        raise ValueError("Native diffusion KV storage cannot be used as an AR-Diffusion slot-write pool")
-    try:
-        flat_keys = storage.keys.view(-1, storage.num_heads, storage.head_dim)
-        flat_values = storage.values.view(-1, storage.num_heads, storage.head_dim)
-    except RuntimeError as exc:
-        raise ValueError("AR-Diffusion KV pages cannot be flattened without a copy") from exc
-    torch._dynamo.mark_static_address(flat_keys)
-    torch._dynamo.mark_static_address(flat_values)
-    return flat_keys, flat_values
-
-
 def allocate_kv_pool_with_views(
     num_blocks: int,
     block_size: int,
@@ -142,7 +123,7 @@ def allocate_kv_pool_with_views(
         zero_block_ids=(0,),
     )
     kv_pools = [[item.keys, item.values] for item in storage]
-    flat_pools = [flat_kv_pool_for_slot_writes(item) for item in storage]
+    flat_pools = [item.slot_views() for item in storage]
     k_pools = [key_pool for key_pool, _ in flat_pools]
     v_pools = [value_pool for _, value_pool in flat_pools]
     return kv_pools, k_pools, v_pools

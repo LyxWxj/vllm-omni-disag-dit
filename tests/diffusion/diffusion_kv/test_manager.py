@@ -122,9 +122,11 @@ def test_native_request_cannot_collide_with_a_registered_streaming_sequence():
         manager.reserve_request("world", (sequence,))
     manager.release_sequence(sequence)
     assert manager.reserve_request("world", (sequence,)) is not None
+    assert manager.sequences == {sequence.request_id: sequence}
     with pytest.raises(ValueError, match="already active"):
         manager.register_sequence(sequence)
     manager.close()
+    assert not manager.sequences
 
 
 def test_streaming_sequence_rejects_stale_adapter_after_id_reuse():

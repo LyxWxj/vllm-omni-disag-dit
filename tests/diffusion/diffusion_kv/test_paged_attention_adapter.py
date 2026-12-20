@@ -1337,9 +1337,15 @@ def test_layer_adapter_accepts_platform_native_backend_and_uses_rank_local_heads
     native_layer.kv_cache = native_cache
     assert native_layer.kv_storage is not None
     assert native_layer.kv_storage.native_cache is native_cache
+    assert native_layer.kv_cache is native_cache
     assert native_layer.kv_storage.keys.shape == (3, 16, 2, 8)
+    storage = native_layer.kv_storage
+    with pytest.raises(ValueError, match="do not match"):
+        native_layer.kv_cache = torch.empty((3, 2, 8, 16), dtype=torch.float16)
+    assert native_layer.kv_storage is storage
     native_layer.kv_cache = None
     assert native_layer.kv_storage is None
+    assert native_layer.kv_cache is None
     # 0.29: the flag no longer rides on the spec, it selects the layout.
     assert layout_for_backend(native_layer.attn_backend).is_block_outermost is True
     assert native_layer._q_scale_float == 1.0

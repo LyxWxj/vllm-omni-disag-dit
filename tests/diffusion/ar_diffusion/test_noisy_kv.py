@@ -243,8 +243,13 @@ def test_reset_all_releases_finished_request_history():
     cache.pool.alloc(key)
     state.retain_history("A", [(0, 0, 0)])
     state.finish_request("A")
+    cache.pool.alloc(("orphan", 0, 0, 0))
+    cache.bind_session_structure("empty", ())
     state.reset_all()
-    assert not cache.pool.has(key)
+    assert not cache.pool.keys
+    assert not cache.cache_manager.histories
+    assert not cache.cache_manager.active_histories
+    assert not cache._session_structural_keys
     state.begin_request("A", plan, chunk_tokens=4)
 
 

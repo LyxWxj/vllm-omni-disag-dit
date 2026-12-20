@@ -27,7 +27,6 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     union_wait_ready,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
-from vllm_omni.experimental.ar_diffusion.kv_cache.paged import flat_kv_pool_for_slot_writes
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedLayerInputs,
     _layer_idx_tensor,
@@ -122,20 +121,14 @@ class VersionPool:
             device=device,
         )
         self.kv_pools = [[layer.keys, layer.values] for layer in self.storage]
-        flat_pools = [flat_kv_pool_for_slot_writes(layer) for layer in self.storage]
+        flat_pools = [layer.slot_views() for layer in self.storage]
         self.k_pools = [keys for keys, _ in flat_pools]
         self.v_pools = [values for _, values in flat_pools]
         self.cache_manager = DiffusionKVCacheManager(
             slot_policy=DiffusionKVSlotPolicy(capacity=capacity, num_groups=num_layers, blocks_per_slot=chunk_blocks)
         )
-
-    @property
-    def free(self) -> list[list[int]]:
-        return self.cache_manager.slot_policy.free
-
-    @property
-    def keys(self) -> dict[VersionKey, int]:
-        return cast(dict[VersionKey, int], self.cache_manager.slot_policy.keys)
+        self.free = self.cache_manager.slot_policy.free
+        self.keys = cast(dict[VersionKey, int], self.cache_manager.slot_policy.keys)
 
     def alloc(self, key: VersionKey) -> int:
         return self.cache_manager.reserve_slot(key, group=self.local_layer(key))
@@ -161,11 +154,13 @@ class VersionPool:
 
     def kv_block_views(self, key: VersionKey, num_blocks: int) -> tuple[torch.Tensor, torch.Tensor]:
         """K/V views ``[num_blocks, block_size, H, D]`` for one version."""
+        if not 0 <= num_blocks <= self.chunk_blocks:
+            raise IndexError(f"KV version needs {num_blocks} blocks, slot capacity is {self.chunk_blocks}")
         slot = self.slot_of(key)
-        layer = self.local_layer(key)
+        storage = self.storage[self.local_layer(key)]
         start = slot * self.chunk_blocks
         end = start + num_blocks
-        return self.storage[layer].block_slice(start, end)
+        return storage.keys[start:end], storage.values[start:end]
 
     def tensor_dict(self, key: VersionKey, num_blocks: int) -> dict[str, torch.Tensor]:
         k, v = self.kv_block_views(key, num_blocks)
@@ -524,16 +519,13 @@ class NoisyKVCache:
         )
         self.transport = NoisyKVTransport(self.pool)
         self.cache_manager = self.pool.cache_manager
+        self._active_states = self.cache_manager.active_histories
         self.resident_peak = 0
         self.bytes_per_version = bytes_per_version
         self.reserved_bytes = self.capacity * bytes_all_layers
         # Pool-scoped history survives per-invocation NoisyKVState instances.
         self._session_structural_keys: dict[str, tuple[object, ...]] = {}
         self._retained_history: dict[str, set[Cell]] = {}
-
-    @property
-    def _active_states(self) -> dict[str, NoisyKVState]:
-        return cast(dict[str, NoisyKVState], self.cache_manager.active_histories)
 
     def release_session(self, session_id: str) -> None:
         """Finish any active invocation, then release one session's history.
@@ -664,12 +656,10 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             raise ValueError("chunk_tokens must be a positive multiple of block_size")
         if chunk_tokens > self.cache.spec.max_chunk_tokens:
             raise ValueError("chunk_tokens exceeds max_chunk_tokens")
-        if req in self.cache._active_states:
-            raise RuntimeError(f"Noisy KV owner {req!r} already has an active request")
         if not 0 <= self._rank < plan.world:
             raise ValueError(f"rank {self._rank} out of range for world {plan.world}")
-        self._plans[req] = plan
         self.cache.cache_manager.activate_history(req, self)
+        self._plans[req] = plan
         self._chunk_tokens[req] = chunk_tokens
         self._local_tasks[req] = frozenset(
             task for slot in range(plan.num_slots) if (task := plan.task(slot, self._rank)) is not None
@@ -735,47 +725,27 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         self._local_tasks.pop(req, None)
         self._completion_global.pop(req, None)
         self._prepared_tasks.difference_update(tuple(item for item in self._prepared_tasks if item[0] == req))
-        self.cache.cache_manager.deactivate_history(req, self)
         if keep_cells:
+            self.cache.cache_manager.deactivate_history(req, self)
             self._retain[req] = set(keep_cells)
         else:
             self._retain.pop(req, None)
             self.cache.cache_manager.forget_history(req, self)
 
-    def release_session(self, session_id: str) -> None:
-        """Drop every pool version and bookkeeping for one finished session."""
-        if session_id in self.cache._active_states:
-            raise RuntimeError("Finish the Noisy KV request before releasing its history")
-        self.end_request(session_id, retain=())
-        leftover = [key for key in self.cache.pool.keys if key[0] == session_id]
-        for key in leftover:
-            self.cache.transport.discard(key)
-            self.cache.pool.release(key)
-        self._retain.pop(session_id, None)
-        self.cache.clear_session_structure(session_id)
-        self.cache.cache_manager.forget_history(session_id, self)
+    release_session = release_history
 
     def reset_all(self) -> None:
         if any(state is not self for state in self.cache._active_states.values()):
             raise RuntimeError("Cannot reset a Noisy KV cache with requests active in another state")
         self.cache.transport.wait_sends()
-        for req in list(set(self._plans) | set(self._retain)):
-            self.end_request(req, retain=())
-        leftover = list(self.cache.pool.keys)
-        for key in leftover:
-            self.cache.transport.discard(key)
-            self.cache.pool.release(key)
-        self._plans.clear()
-        self._local_tasks.clear()
-        self._completion_global.clear()
-        self._prepared_tasks.clear()
-        self._chunk_tokens.clear()
-        self._last_use_global.clear()
-        self._retain.clear()
-        self.cache._session_structural_keys.clear()
-        for req in tuple(self.cache.cache_manager.histories):
-            history = self.cache.cache_manager.histories[req]
-            self.cache.cache_manager.forget_history(req, history)
+        owners = (
+            self.cache.cache_manager.histories.keys()
+            | self._retain.keys()
+            | self.cache._session_structural_keys.keys()
+            | {key[0] for key in self.cache.pool.keys}
+        )
+        for req in owners:
+            self.cache.release_session(req)
         self._inflight = ()
         self._clear_prepare_caches()
 

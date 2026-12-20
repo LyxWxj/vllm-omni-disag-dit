@@ -31,7 +31,6 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
     ChunkWindowManager,
     ChunkWindowSpec,
     chunk_slot_mapping,
-    flat_kv_pool_for_slot_writes,
     pool_write_chunk,
     resident_block_ids,
     visible_window_blocks,
@@ -548,6 +547,8 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
 
         layer_names = [f"ar_diffusion.layer.{i}" for i in range(num_layers)]
         self.cache_manager = _build_diffusion_kv_manager(self.spec, layer_names, num_blocks, max_model_len)
+        self.manager = self.cache_manager.native_manager
+        self._adapters = self.cache_manager.sequences
         self.managed_num_blocks = num_blocks
         self.num_blocks = num_blocks
         self.num_blocks_total = self.managed_num_blocks + self.scratch_num_blocks + self.superpage_private_pages
@@ -603,7 +604,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             zero_block_ids=(0,),
         )
         self._kv_pools = [[storage.keys, storage.values] for storage in self._kv_storage]
-        flat_pools = [flat_kv_pool_for_slot_writes(storage) for storage in self._kv_storage]
+        flat_pools = [storage.slot_views() for storage in self._kv_storage]
         self._k_pools = [key_pool for key_pool, _ in flat_pools]
         self._v_pools = [value_pool for _, value_pool in flat_pools]
         if self.history_staging_tokens and self.segmented_spec is None:
@@ -613,14 +614,6 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
                 self._allocate_segmented_staging(self.segmented_spec.initial_staging_tokens)
                 for _ in range(self.num_local_kv_branches)
             ]
-
-    @property
-    def manager(self) -> KVCacheManager:
-        return self.cache_manager.native_manager
-
-    @property
-    def _adapters(self) -> dict[str, ARDiffusionRequestAdapter]:
-        return cast(dict[str, ARDiffusionRequestAdapter], self.cache_manager.sequences)
 
     def _allocate_segmented_staging(self, tokens: int) -> SegmentedStaging:
         return SegmentedStaging(self._allocate_staging_layers(tokens), tokens)
@@ -875,8 +868,6 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self.cache_manager.require_current_sequence(adapter)
 
     def begin_request(self, request_id: str, *, prefill_prefix_tokens: int = 0) -> ARDiffusionRequestAdapter:
-        if request_id in self._adapters:
-            raise ValueError(f"AR-Diffusion request ID {request_id!r} is already active")
         adapter = ARDiffusionRequestAdapter(
             request_id,
             chunk_size=self.spec.chunk_size,

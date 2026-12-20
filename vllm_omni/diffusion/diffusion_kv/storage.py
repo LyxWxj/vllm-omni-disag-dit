@@ -23,52 +23,7 @@ class DiffusionKVBlockStorage:
 
     keys: torch.Tensor
     values: torch.Tensor
-    tokens_per_block: int
     native_cache: torch.Tensor | None = None
-
-    def __post_init__(self) -> None:
-        if self.keys.ndim != 4 or self.values.ndim != 4:
-            raise ValueError("Diffusion K/V block views must each have four dimensions")
-        if self.keys.shape != self.values.shape:
-            raise ValueError(f"Diffusion K/V block view shapes differ: {self.keys.shape} != {self.values.shape}")
-        if self.tokens_per_block <= 0 or self.keys.shape[1] != self.tokens_per_block:
-            raise ValueError(
-                "Diffusion K/V block view token axis does not match tokens_per_block: "
-                f"shape={tuple(self.keys.shape)}, tokens_per_block={self.tokens_per_block}"
-            )
-
-    @classmethod
-    def allocate(
-        cls,
-        *,
-        num_blocks: int,
-        tokens_per_block: int,
-        num_heads: int,
-        head_dim: int,
-        dtype: torch.dtype,
-        device: torch.device,
-        zero_block_ids: Sequence[int] = (),
-    ) -> DiffusionKVBlockStorage:
-        """Allocate separate K/V pools and expose block-shaped zero-copy views."""
-        if num_blocks <= 0 or tokens_per_block <= 0 or num_heads <= 0 or head_dim <= 0:
-            raise ValueError(
-                "Diffusion K/V storage dimensions must be positive: "
-                f"num_blocks={num_blocks}, tokens_per_block={tokens_per_block}, "
-                f"num_heads={num_heads}, head_dim={head_dim}"
-            )
-        block_shape = (num_blocks, tokens_per_block, num_heads, head_dim)
-        keys = torch.empty(block_shape, dtype=dtype, device=device)
-        values = torch.empty(block_shape, dtype=dtype, device=device)
-        for block_id in zero_block_ids:
-            if not 0 <= block_id < num_blocks:
-                raise ValueError(f"Zero-initialized block ID {block_id} is outside [0, {num_blocks})")
-            keys[block_id].zero_()
-            values[block_id].zero_()
-        return cls(
-            keys=keys,
-            values=values,
-            tokens_per_block=tokens_per_block,
-        )
 
     @classmethod
     def from_native_cache(
@@ -76,8 +31,8 @@ class DiffusionKVBlockStorage:
         cache: torch.Tensor,
         *,
         tokens_per_block: int,
-        num_heads: int | None = None,
-        native_heads_first: bool | None = None,
+        num_heads: int,
+        native_heads_first: bool,
     ) -> DiffusionKVBlockStorage:
         """Adopt packed CUDA or split-K/V native paged-cache layouts."""
         if tokens_per_block <= 0:
@@ -87,66 +42,38 @@ class DiffusionKVBlockStorage:
                 raise ValueError(
                     f"Packed native diffusion KV cache last dimension must split evenly into K/V, got {cache.shape[-1]}"
                 )
-            if cache.shape[2] != tokens_per_block:
-                raise ValueError(
-                    f"Native diffusion KV token axis {cache.shape[2]} does not match "
-                    f"tokens_per_block={tokens_per_block}"
-                )
-            if num_heads is not None and cache.shape[1] != num_heads:
-                raise ValueError(f"Native diffusion KV head axis {cache.shape[1]} does not match num_heads={num_heads}")
             key_values = cache.transpose(1, 2).split(cache.shape[-1] // 2, dim=-1)
         elif cache.ndim == 5 and cache.shape[0] == 2:
             key_cache, value_cache = cache.unbind(0)
-            heads_first_shape = cache.shape[3] == tokens_per_block and (
-                num_heads is None or cache.shape[2] == num_heads
+            key_values = (
+                (key_cache.transpose(1, 2), value_cache.transpose(1, 2))
+                if native_heads_first
+                else (key_cache, value_cache)
             )
-            tokens_first_shape = cache.shape[2] == tokens_per_block and (
-                num_heads is None or cache.shape[3] == num_heads
-            )
-            if native_heads_first is True and heads_first_shape:
-                key_values = (key_cache.transpose(1, 2), value_cache.transpose(1, 2))
-            elif native_heads_first is False and tokens_first_shape:
-                key_values = (key_cache, value_cache)
-            elif native_heads_first is None and heads_first_shape and not tokens_first_shape:
-                key_values = (key_cache.transpose(1, 2), value_cache.transpose(1, 2))
-            elif native_heads_first is None and tokens_first_shape and not heads_first_shape:
-                key_values = (key_cache, value_cache)
-            else:
-                raise ValueError(
-                    "Native diffusion KV cache does not match either [2, blocks, heads, tokens, dim] "
-                    "or [2, blocks, tokens, heads, dim]: "
-                    f"shape={tuple(cache.shape)}, tokens_per_block={tokens_per_block}, num_heads={num_heads}, "
-                    f"native_heads_first={native_heads_first}"
-                )
         else:
             raise ValueError(
                 "Native diffusion KV cache must be a packed four-dimensional tensor or a split five-dimensional "
                 f"K/V tensor, got shape={tuple(cache.shape)}"
             )
-        return cls(
-            keys=key_values[0],
-            values=key_values[1],
-            tokens_per_block=tokens_per_block,
-            native_cache=cache,
-        )
+        if key_values[0].shape[1:3] != (tokens_per_block, num_heads):
+            raise ValueError(
+                f"Native diffusion KV axes {tuple(key_values[0].shape)} do not match "
+                f"tokens_per_block={tokens_per_block}, num_heads={num_heads}"
+            )
+        return cls(key_values[0], key_values[1], cache)
 
-    @property
-    def num_blocks(self) -> int:
-        return self.keys.shape[0]
-
-    @property
-    def num_heads(self) -> int:
-        return self.keys.shape[2]
-
-    @property
-    def head_dim(self) -> int:
-        return self.keys.shape[3]
-
-    def block_slice(self, start: int, stop: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return a zero-copy K/V view over a half-open range of pages."""
-        if not 0 <= start <= stop <= self.num_blocks:
-            raise IndexError(f"KV block range [{start}, {stop}) exceeds pool capacity {self.num_blocks}")
-        return self.keys[start:stop], self.values[start:stop]
+    def slot_views(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Borrow static, zero-copy flat views for separate K/V slot writes."""
+        if self.native_cache is not None:
+            raise ValueError("Native diffusion KV storage cannot be used as an AR-Diffusion slot-write pool")
+        try:
+            keys = self.keys.view(-1, *self.keys.shape[-2:])
+            values = self.values.view(-1, *self.values.shape[-2:])
+        except RuntimeError as exc:
+            raise ValueError("AR-Diffusion KV pages cannot be flattened without a copy") from exc
+        torch._dynamo.mark_static_address(keys)
+        torch._dynamo.mark_static_address(values)
+        return keys, values
 
 
 def allocate_layer_storage(
@@ -161,17 +88,17 @@ def allocate_layer_storage(
     zero_block_ids: Sequence[int] = (),
 ) -> list[DiffusionKVBlockStorage]:
     """Allocate independent, layer-local K/V block storage."""
-    if num_layers <= 0:
-        raise ValueError(f"num_layers must be positive, got {num_layers}")
-    return [
-        DiffusionKVBlockStorage.allocate(
-            num_blocks=num_blocks,
-            tokens_per_block=tokens_per_block,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            dtype=dtype,
-            device=device,
-            zero_block_ids=zero_block_ids,
-        )
-        for _ in range(num_layers)
-    ]
+    if min(num_layers, num_blocks, tokens_per_block, num_heads, head_dim) <= 0:
+        raise ValueError("Diffusion K/V storage dimensions must be positive")
+    if any(block_id < 0 or block_id >= num_blocks for block_id in zero_block_ids):
+        raise ValueError(f"Zero-initialized block IDs {zero_block_ids} exceed pool capacity {num_blocks}")
+    block_shape = (num_blocks, tokens_per_block, num_heads, head_dim)
+    layers = []
+    for _ in range(num_layers):
+        keys = torch.empty(block_shape, dtype=dtype, device=device)
+        values = torch.empty(block_shape, dtype=dtype, device=device)
+        for block_id in zero_block_ids:
+            keys[block_id].zero_()
+            values[block_id].zero_()
+        layers.append(DiffusionKVBlockStorage(keys, values))
+    return layers

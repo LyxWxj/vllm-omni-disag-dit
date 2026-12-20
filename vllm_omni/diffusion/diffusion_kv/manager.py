@@ -83,7 +83,6 @@ class DiffusionKVCacheManager:
         )
         self._requests: dict[str, tuple[DiffusionKVRequest, ...]] = {}
         self._metadata: dict[str, DiffusionKVMetadata] = {}
-        self._internal_request_ids: set[str] = set()
         self._next_allocation_generation = 1
         self.sequences: dict[str, DiffusionKVSequence] = {}
         self.histories: OrderedDict[str, DiffusionKVHistory] = OrderedDict()
@@ -104,7 +103,7 @@ class DiffusionKVCacheManager:
     def register_sequence(self, sequence: DiffusionKVSequence) -> None:
         if self._native_manager is None:
             raise RuntimeError("This diffusion KV manager uses version slots")
-        if sequence.request_id in self.sequences or sequence.request_id in self._internal_request_ids:
+        if sequence.request_id in self.sequences:
             raise ValueError(f"Diffusion KV request ID {sequence.request_id!r} is already active")
         self.sequences[sequence.request_id] = sequence
 
@@ -182,8 +181,7 @@ class DiffusionKVCacheManager:
 
     def forget_history(self, owner: str, history: DiffusionKVHistory) -> None:
         self.deactivate_history(owner, history)
-        if self.histories.get(owner) is history:
-            del self.histories[owner]
+        self.histories.pop(owner, None)
 
     def finish_request(self, owner: str) -> None:
         if owner in self._requests:
@@ -315,7 +313,7 @@ class DiffusionKVCacheManager:
             )
         if len(internal_ids) != len(set(internal_ids)):
             raise ValueError(f"Diffusion KV internal request IDs must be unique, got {internal_ids}")
-        conflicts = (self._internal_request_ids | self.sequences.keys()).intersection(internal_ids)
+        conflicts = self.sequences.keys() & internal_ids
         if conflicts:
             raise ValueError(f"Diffusion KV internal request IDs are already allocated: {sorted(conflicts)}")
         for request in requests:
@@ -403,7 +401,7 @@ class DiffusionKVCacheManager:
         self._next_allocation_generation += 1
         self._requests[public_request_id] = requests
         self._metadata[public_request_id] = metadata
-        self._internal_request_ids.update(internal_ids)
+        self.sequences.update((request.request_id, request) for request in requests)
         return metadata
 
     def publish_request(self, public_request_id: str) -> None:
@@ -432,11 +430,7 @@ class DiffusionKVCacheManager:
     def free_request(self, public_request_id: str) -> None:
         requests = self._requests.pop(public_request_id, ())
         self._metadata.pop(public_request_id, None)
-        for request in reversed(requests):
-            free_kv_blocks_in_physical_order(self.native_manager, cast(Request, request))
-            request.num_computed_tokens = 0
-            request.shared_prefix_boundary = 0
-            self._internal_request_ids.discard(request.request_id)
+        self._rollback(requests)
 
     def close(self) -> None:
         for public_request_id in tuple(self._requests):
@@ -454,3 +448,4 @@ class DiffusionKVCacheManager:
             free_kv_blocks_in_physical_order(self.native_manager, cast(Request, request))
             request.num_computed_tokens = 0
             request.shared_prefix_boundary = 0
+            self.sequences.pop(request.request_id, None)

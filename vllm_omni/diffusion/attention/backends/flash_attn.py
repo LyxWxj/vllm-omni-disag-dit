@@ -946,8 +946,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         layer = getattr(paged_kv_context, "layer", None)
         if layer is None:
             raise TypeError("paged_kv_context must expose a native diffusion attention layer")
-        kv_storage = getattr(layer, "kv_storage", None)
-        kv_cache = kv_storage.native_cache if kv_storage is not None else getattr(layer, "kv_cache", None)
+        kv_cache = getattr(layer, "kv_cache", None)
         if kv_cache is None:
             raise RuntimeError(f"Native KV cache is not bound for diffusion layer {layer.layer_name!r}")
         native_impl = getattr(layer, "impl", None)
