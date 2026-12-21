@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable
 from typing import Protocol, TypeAlias
 
 from vllm_omni.diffusion.diffusion_kv.lifecycle import KVCacheLifecycle
@@ -15,44 +14,53 @@ class DiffusionKVSequence(Protocol):
     @property
     def num_computed_tokens(self) -> int: ...
 
-    @property
-    def num_prompt_tokens(self) -> int: ...
-
 
 DiffusionKVHistory: TypeAlias = KVCacheLifecycle[str]
+VersionKey: TypeAlias = tuple[str, int, int, int]  # owner, chunk, denoise step, transformer layer
+BlockOwner: TypeAlias = DiffusionKVSequence | VersionKey
+BlockTable: TypeAlias = tuple[list[int], ...]
 
 
 class DiffusionKVSlotPolicy:
-    def __init__(self, *, capacity: int, num_groups: int, blocks_per_slot: int) -> None:
-        if capacity <= 0 or num_groups <= 0 or blocks_per_slot <= 0:
-            raise ValueError("Slot capacity, group count and blocks_per_slot must be positive")
+    """A version owns one contiguous block range in its local layer."""
+
+    def __init__(
+        self, *, capacity: int, num_layers: int, blocks_per_slot: int, block_size: int, layer_offset: int = 0
+    ) -> None:
+        if min(capacity, num_layers, blocks_per_slot, block_size) <= 0:
+            raise ValueError("KV slot capacity, layer count and block dimensions must be positive")
         self.capacity = capacity
         self.blocks_per_slot = blocks_per_slot
-        self.free = [list(range(capacity - 1, -1, -1)) for _ in range(num_groups)]
-        self.keys: dict[Hashable, int] = {}
-        self._groups: dict[Hashable, int] = {}
+        self.tokens_per_slot = blocks_per_slot * block_size
+        self.layer_offset = layer_offset
+        self.free = [list(range(capacity - 1, -1, -1)) for _ in range(num_layers)]
+        self.keys: dict[VersionKey, int] = {}
 
-    def allocate(self, key: Hashable, group: int) -> int:
-        if not 0 <= group < len(self.free):
-            raise ValueError(f"Slot group {group} is outside [0, {len(self.free)})")
+    def local_layer(self, key: VersionKey) -> int:
+        """Map remote versions into the same layer-local pool as their receivers."""
+        layer = key[3] - self.layer_offset
+        return layer if 0 <= layer < len(self.free) else key[3] % len(self.free)
+
+    def allocate(self, key: VersionKey, num_tokens: int) -> bool:
+        if num_tokens > self.tokens_per_slot:
+            raise ValueError(f"KV version needs {num_tokens} tokens, slot capacity is {self.tokens_per_slot}")
         if key in self.keys:
-            if self._groups[key] != group:
-                raise ValueError("A resident KV slot cannot change its layer group")
-            return self.keys[key]
-        free = self.free[group]
+            return True
+        free = self.free[self.local_layer(key)]
         if not free:
-            raise RuntimeError(f"KV slot pool exhausted on layer={group} (per-layer capacity={self.capacity})")
-        slot = free.pop()
-        self.keys[key] = slot
-        self._groups[key] = group
-        return slot
+            return False
+        self.keys[key] = free.pop()
+        return True
 
-    def release(self, key: Hashable) -> None:
+    def release(self, key: VersionKey) -> None:
         slot = self.keys.pop(key, None)
         if slot is not None:
-            self.free[self._groups.pop(key)].append(slot)
+            self.free[self.local_layer(key)].append(slot)
 
-    def block_ids(self, slot: int) -> list[int]:
+    def block_ids(self, key: VersionKey) -> BlockTable:
+        return (self.slot_blocks(self.keys[key]),)
+
+    def slot_blocks(self, slot: int) -> list[int]:
         if not 0 <= slot < self.capacity:
             raise ValueError(f"Slot {slot} is outside [0, {self.capacity})")
         start = slot * self.blocks_per_slot

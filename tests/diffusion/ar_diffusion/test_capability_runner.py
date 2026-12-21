@@ -975,13 +975,13 @@ def test_runner_routes_session_and_sequence_lifecycle_through_shared_manager(mon
     assert runner.kv_cache._adapters is manager.sequences
     free = manager.native_manager.block_pool.get_num_free_blocks()
     allocations = []
-    allocate_sequence = manager.allocate_sequence
+    allocate = manager.allocate
 
     def record_allocation(sequence, num_tokens):
         allocations.append((sequence.request_id, num_tokens))
-        return allocate_sequence(sequence, num_tokens)
+        return allocate(sequence, num_tokens)
 
-    monkeypatch.setattr(manager, "allocate_sequence", record_allocation)
+    monkeypatch.setattr(manager, "allocate", record_allocation)
     state = commit_one_frame(runner, "world", POS)
     commit_one_frame(runner, "world", NEG)
     assert allocations == [("ar::world::positive", BLOCK), ("ar::world::negative", BLOCK)]

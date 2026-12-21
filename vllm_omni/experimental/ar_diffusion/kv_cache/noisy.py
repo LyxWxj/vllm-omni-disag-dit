@@ -7,13 +7,13 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 import torch
 import torch.distributed as dist
 
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
-from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVSlotPolicy
+from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVSlotPolicy, VersionKey
 from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage, allocate_layer_storage
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import (
     PRIOR_HANDOFF_SLOT,
@@ -32,20 +32,9 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     _layer_idx_tensor,
 )
 
-VersionKey = tuple[str, int, int, int]  # req, chunk, step, block
-
 
 def _version_key(req: str, version: Cell) -> VersionKey:
     return (req, version[0], version[1], version[2])
-
-
-def _layer_of(key: VersionKey, *, num_layers: int, layer_offset: int = 0) -> int:
-    """Absolute block → local pool layer; remote versions use ``block % num_layers``."""
-    block = key[3]
-    local = block - layer_offset
-    if not 0 <= local < num_layers:
-        local = block % num_layers
-    return local
 
 
 @dataclass(frozen=True)
@@ -101,10 +90,18 @@ class VersionPool:
         device: torch.device,
         layer_offset: int = 0,
     ) -> None:
-        if capacity < 1:
-            raise ValueError(f"capacity must be positive, got {capacity}")
-        if num_layers < 1:
-            raise ValueError(f"num_layers must be positive, got {num_layers}")
+        policy = DiffusionKVSlotPolicy(
+            capacity=capacity,
+            num_layers=num_layers,
+            blocks_per_slot=chunk_blocks,
+            block_size=block_size,
+            layer_offset=layer_offset,
+        )
+        self.cache_manager = DiffusionKVCacheManager(policy)
+        self.free = policy.free
+        self.keys = policy.keys
+        self.local_layer = policy.local_layer
+        self.block_ids = policy.slot_blocks
         self.capacity = capacity
         self.chunk_blocks = chunk_blocks
         self.block_size = block_size
@@ -124,17 +121,14 @@ class VersionPool:
         flat_pools = [layer.slot_views() for layer in self.storage]
         self.k_pools = [keys for keys, _ in flat_pools]
         self.v_pools = [values for _, values in flat_pools]
-        self.cache_manager = DiffusionKVCacheManager(
-            slot_policy=DiffusionKVSlotPolicy(capacity=capacity, num_groups=num_layers, blocks_per_slot=chunk_blocks)
-        )
-        self.free = self.cache_manager.slot_policy.free
-        self.keys = cast(dict[VersionKey, int], self.cache_manager.slot_policy.keys)
 
     def alloc(self, key: VersionKey) -> int:
-        return self.cache_manager.reserve_slot(key, group=self.local_layer(key))
+        if not self.cache_manager.allocate(key, self.chunk_blocks * self.block_size):
+            raise RuntimeError(f"KV slot pool exhausted on layer={self.local_layer(key)} (capacity={self.capacity})")
+        return self.keys[key]
 
     def release(self, key: VersionKey) -> None:
-        self.cache_manager.release_slot(key)
+        self.cache_manager.release(key)
 
     def slot_of(self, key: VersionKey) -> int:
         return self.keys[key]
@@ -145,12 +139,6 @@ class VersionPool:
     @property
     def has_free(self) -> bool:
         return any(bool(stack) for stack in self.free)
-
-    def block_ids(self, slot: int) -> list[int]:
-        return self.cache_manager.slot_policy.block_ids(slot)
-
-    def local_layer(self, key: VersionKey) -> int:
-        return _layer_of(key, num_layers=self.num_layers, layer_offset=self.layer_offset)
 
     def kv_block_views(self, key: VersionKey, num_blocks: int) -> tuple[torch.Tensor, torch.Tensor]:
         """K/V views ``[num_blocks, block_size, H, D]`` for one version."""
@@ -842,9 +830,9 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
                 src_key = _version_key(req, src.version)
                 if not pool.has(src_key):
                     raise RuntimeError(f"I5: source {src_key} missing at prepare")
-                blocks.extend(pool.block_ids(pool.slot_of(src_key))[:num_chunk_blocks])
+                blocks.extend(pool.cache_manager.block_ids(src_key)[0][:num_chunk_blocks])
             write_slot = pool.alloc(write_key)
-            blocks.extend(pool.block_ids(write_slot)[:num_chunk_blocks])
+            blocks.extend(pool.cache_manager.block_ids(write_key)[0][:num_chunk_blocks])
             if len(blocks) > width:
                 raise RuntimeError(f"block_table width {width} too small for {len(blocks)} blocks")
             # Do not overwrite pinned CPU source while a prior non_blocking H2D is in flight.

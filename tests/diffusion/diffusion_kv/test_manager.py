@@ -84,34 +84,33 @@ def test_shared_lifecycle_publishes_mot_prefix_and_releases_all_cfg_rows():
 
 
 def test_version_slot_policy_is_layer_local_and_reuses_released_blocks():
-    policy = DiffusionKVSlotPolicy(capacity=2, num_groups=2, blocks_per_slot=3)
-    manager = DiffusionKVCacheManager(slot_policy=policy)
-    first = manager.reserve_slot(("A", 0, 1, 0), group=0)
-    assert manager.reserve_slot(("A", 0, 1, 0), group=0) == first
-    assert manager.reserve_slot(("A", 0, 1, 1), group=1) == first
-    second = manager.reserve_slot(("B", 0, 1, 0), group=0)
-    assert second != first
-    assert policy.block_ids(first) == [0, 1, 2]
-    with pytest.raises(RuntimeError, match="exhausted"):
-        manager.reserve_slot(("C", 0, 1, 0), group=0)
-    manager.release_slot(("A", 0, 1, 0))
-    assert manager.reserve_slot(("C", 0, 1, 0), group=0) == first
-    assert ("A", 0, 1, 1) in policy.keys
+    policy = DiffusionKVSlotPolicy(capacity=2, num_layers=2, blocks_per_slot=3, block_size=4, layer_offset=3)
+    manager = DiffusionKVCacheManager(policy)
+    first, other = ("A", 0, 1, 3), ("A", 0, 1, 4)
+    second, remote = ("B", 0, 1, 3), ("C", 0, 1, 0)
+    for key in (first, first, other, second):
+        assert manager.allocate(key, 12)
+    assert manager.block_ids(first) == manager.block_ids(other) == ([0, 1, 2],)
+    assert manager.block_ids(second) == ([3, 4, 5],)
+    assert not manager.allocate(remote, 12)
+    manager.release(first)
+    manager.release(first)
+    assert manager.allocate(remote, 12)
+    assert manager.block_ids(remote) == ([0, 1, 2],)
+    assert other in policy.keys
     manager.close()
     manager.close()
     assert not policy.keys
     assert policy.free == [[1, 0], [1, 0]]
 
 
-def test_version_slot_policy_rejects_changing_resident_layer():
-    manager = DiffusionKVCacheManager(slot_policy=DiffusionKVSlotPolicy(capacity=1, num_groups=2, blocks_per_slot=1))
-    manager.reserve_slot("version", group=0)
-    with pytest.raises(ValueError, match="cannot change"):
-        manager.reserve_slot("version", group=1)
-    assert manager.slot_policy.free == [[], [0]]
-    manager.release_slot("version")
-    manager.release_slot("version")
-    assert manager.slot_policy.free == [[0], [0]]
+def test_version_allocation_checks_capacity_before_claiming_a_slot():
+    policy = DiffusionKVSlotPolicy(capacity=1, num_layers=2, blocks_per_slot=2, block_size=4)
+    manager = DiffusionKVCacheManager(policy)
+    with pytest.raises(ValueError, match="slot capacity"):
+        manager.allocate(("A", 0, 0, 0), 9)
+    assert not policy.keys
+    assert policy.free == [[0], [0]]
 
 
 def test_native_request_cannot_collide_with_a_registered_streaming_sequence():
@@ -120,7 +119,7 @@ def test_native_request_cannot_collide_with_a_registered_streaming_sequence():
     manager.register_sequence(sequence)
     with pytest.raises(ValueError, match="already allocated"):
         manager.reserve_request("world", (sequence,))
-    manager.release_sequence(sequence)
+    manager.release(sequence)
     assert manager.reserve_request("world", (sequence,)) is not None
     assert manager.sequences == {sequence.request_id: sequence}
     with pytest.raises(ValueError, match="already active"):
@@ -133,21 +132,24 @@ def test_streaming_sequence_rejects_stale_adapter_after_id_reuse():
     manager = _manager(8)
     old = _request("world", 0)
     manager.register_sequence(old)
-    manager.allocate_sequence(old, 4)
-    manager.release_sequence(old)
+    assert manager.allocate(old, 4)
+    manager.release(old)
     current = _request("world", 0)
     manager.register_sequence(current)
-    blocks = manager.allocate_sequence(current, 4)
+    assert manager.allocate(current, 4)
+    blocks = manager.block_ids(current)
     with pytest.raises(RuntimeError, match="matching active adapter"):
-        manager.allocate_sequence(old, 4)
+        manager.allocate(old, 4)
     with pytest.raises(RuntimeError, match="matching active adapter"):
-        manager.release_sequence(old)
-    assert manager.native_manager.get_block_ids(current.request_id)[0] == blocks
+        manager.block_ids(old)
+    with pytest.raises(RuntimeError, match="matching active adapter"):
+        manager.release(old)
+    assert manager.native_manager.get_block_ids(current.request_id) == blocks
     manager.close()
 
 
 def test_version_manager_rejects_native_reservation_before_registering_state():
-    manager = DiffusionKVCacheManager(slot_policy=DiffusionKVSlotPolicy(capacity=1, num_groups=1, blocks_per_slot=1))
+    manager = DiffusionKVCacheManager(DiffusionKVSlotPolicy(capacity=1, num_layers=1, blocks_per_slot=1, block_size=4))
     with pytest.raises(RuntimeError, match="version slots"):
         manager.reserve_request("image", (_request("image", 0),))
     with pytest.raises(RuntimeError, match="version slots"):
@@ -362,10 +364,11 @@ def test_reallocated_request_gets_a_new_allocation_generation() -> None:
     assert second.allocation_generation == first.allocation_generation + 1
 
 
-def test_cfg_allocation_exception_rolls_back(monkeypatch) -> None:
+@pytest.mark.parametrize("operation", ["allocate", "block_ids"])
+def test_cfg_allocation_exception_rolls_back(monkeypatch, operation) -> None:
     manager = _manager(8)
     free_before = manager.native_manager.block_pool.get_num_free_blocks()
-    native_allocate = manager.native_manager.allocate_slots
+    original = getattr(manager, operation)
     num_calls = 0
 
     def fail_second_allocation(*args, **kwargs):
@@ -373,9 +376,9 @@ def test_cfg_allocation_exception_rolls_back(monkeypatch) -> None:
         num_calls += 1
         if num_calls == 2:
             raise RuntimeError("injected allocation failure")
-        return native_allocate(*args, **kwargs)
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(manager.native_manager, "allocate_slots", fail_second_allocation)
+    monkeypatch.setattr(manager, operation, fail_second_allocation)
 
     with pytest.raises(RuntimeError, match="injected allocation failure"):
         manager.reserve_request(
@@ -384,6 +387,7 @@ def test_cfg_allocation_exception_rolls_back(monkeypatch) -> None:
         )
 
     assert manager.has_request("public") is False
+    assert not manager.sequences
     assert manager.native_manager.block_pool.get_num_free_blocks() == free_before
 
 

@@ -888,15 +888,13 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
 
     def release_history(self, owner: ARDiffusionRequestAdapter) -> None:
         """Release one branch/segment allocation after computation stops."""
-        adapter = owner
-        self._require_current_adapter(adapter)
         _log.debug(
             "AR-Diffusion end_request: req=%s chunks=%d free=%d",
-            adapter.request_id,
-            adapter.completed_chunks,
+            owner.request_id,
+            owner.completed_chunks,
             self.manager.block_pool.get_num_free_blocks(),
         )
-        self.cache_manager.release_sequence(adapter)
+        self.cache_manager.release(owner)
 
     def end_request(self, adapter: ARDiffusionRequestAdapter) -> None:
         """Compatibility entry point for releasing an owner's entire history."""
@@ -923,11 +921,12 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
 
     def allocate_token_slots(self, adapter: ARDiffusionRequestAdapter, num_tokens: int) -> list[int]:
         """Allocate managed blocks for an in-flight video span without committing it."""
-        return self.cache_manager.allocate_sequence(adapter, num_tokens)
+        if not self.cache_manager.allocate(adapter, num_tokens):
+            raise RuntimeError("AR-Diffusion KV pool exhausted while allocating paged attention slots")
+        return self.block_table(adapter)
 
     def block_table(self, adapter: ARDiffusionRequestAdapter) -> list[int]:
-        self._require_current_adapter(adapter)
-        return list(self.manager.get_block_ids(adapter.request_id)[0])
+        return self.cache_manager.block_ids(adapter)[0]
 
     def block_ids_at(self, adapter: ARDiffusionRequestAdapter, indices: Sequence[int]) -> list[int]:
         """Block ids at ``indices`` of the request's block table, without copying it.
@@ -985,7 +984,9 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self._require_current_adapter(adapter)
         _log.debug("AR-Diffusion commit: req=%s before=%d", adapter.request_id, adapter.completed_chunks)
         adapter.on_chunk_committed()
-        self.cache_manager.publish_sequence(adapter)
+        self.manager.remove_skipped_blocks(
+            adapter.request_id, adapter.num_computed_tokens, num_prompt_tokens=adapter.num_prompt_tokens
+        )
         window_manager = cast(ChunkWindowManager, self.manager.coordinator.single_type_managers[0])
         adapter.compacted_tokens += window_manager.compact_block_table(adapter.request_id)
         _log.debug("AR-Diffusion commit: req=%s after=%d", adapter.request_id, adapter.completed_chunks)
