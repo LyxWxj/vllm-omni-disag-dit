@@ -106,12 +106,13 @@ flowchart LR
 | Paged attention adapter | Layout translation, slot metadata, and backend dispatch | Capacity management or request admission |
 | Platform backend | Native page geometry, metadata construction, and kernel selection | Model-specific token semantics |
 
-`DiffusionKVCacheManager` provides request reservation, incremental sequence
-allocation and retained-history ownership. Its MoT instance runs in the
-Scheduler, groups and atomically allocates the internal sequences for one
-request, then publishes `DiffusionKVMetadata` over the Worker-owned physical
-pool. AR-Diffusion uses worker-local instances of the same manager for window
-and segment sequences and NoisyKV version slots. The
+`DiffusionKVCacheManager` accepts `KVCacheConfig` and routes allocation through
+a policy-created primitive bound to its native `KVCacheManager`. Its MoT
+instance runs in the Scheduler, groups and atomically allocates the internal
+sequences for one request, then publishes `DiffusionKVMetadata` over the
+Worker-owned physical pool. AR-Diffusion uses worker-local instances of the
+same manager for native window and segment sequences and policy-managed NoisyKV
+version slots. The
 [AR KV backend contract](ar_diffusion_kv_backends.md#shared-cache-manager)
 describes those allocation and lifecycle policies.
 

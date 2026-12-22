@@ -69,6 +69,17 @@ def _manager(
     )
 
 
+def _slot_manager(policy: DiffusionKVSlotPolicy) -> DiffusionKVCacheManager:
+    num_blocks = policy.capacity * policy.blocks_per_slot
+    return DiffusionKVCacheManager(
+        _config(num_blocks),
+        allocation_policy=policy,
+        max_model_len=64,
+        scheduler_block_size=BLOCK_SIZE,
+        hash_block_size=BLOCK_SIZE,
+    )
+
+
 def test_shared_lifecycle_publishes_mot_prefix_and_releases_all_cfg_rows():
     manager = _manager(8, enable_prefix_caching=True)
     requests = tuple(_request("cold", row, cache_token_ids=range(4)) for row in range(2))
@@ -86,7 +97,7 @@ def test_shared_lifecycle_publishes_mot_prefix_and_releases_all_cfg_rows():
 
 def test_version_slot_policy_is_layer_local_and_reuses_released_blocks():
     policy = DiffusionKVSlotPolicy(capacity=2, num_layers=2, blocks_per_slot=3, block_size=4, layer_offset=3)
-    manager = DiffusionKVCacheManager(policy)
+    manager = _slot_manager(policy)
     first, other = ("A", 0, 1, 3), ("A", 0, 1, 4)
     second, remote = ("B", 0, 1, 3), ("C", 0, 1, 0)
     for key in (first, first, other, second):
@@ -107,7 +118,7 @@ def test_version_slot_policy_is_layer_local_and_reuses_released_blocks():
 
 def test_version_allocation_checks_capacity_before_claiming_a_slot():
     policy = DiffusionKVSlotPolicy(capacity=1, num_layers=2, blocks_per_slot=2, block_size=4)
-    manager = DiffusionKVCacheManager(policy)
+    manager = _slot_manager(policy)
     with pytest.raises(ValueError, match="slot capacity"):
         manager.allocate(("A", 0, 0, 0), 9)
     assert not policy.keys
@@ -135,9 +146,8 @@ def test_shared_block_cache_exposes_native_and_version_owner_spans():
     assert native_values.shape == native_keys.shape
     native_manager.release(request)
 
-    slot_manager = DiffusionKVCacheManager(
-        DiffusionKVSlotPolicy(capacity=2, num_layers=2, blocks_per_slot=2, block_size=BLOCK_SIZE, layer_offset=3)
-    )
+    slot_policy = DiffusionKVSlotPolicy(capacity=2, num_layers=2, blocks_per_slot=2, block_size=BLOCK_SIZE, layer_offset=3)
+    slot_manager = _slot_manager(slot_policy)
     slot_blocks = DiffusionKVBlockCache(slot_manager)
     slot_blocks.allocate_storage(
         num_blocks=4,
@@ -158,7 +168,7 @@ def test_shared_block_cache_exposes_native_and_version_owner_spans():
     torch.testing.assert_close(copied_keys, source_keys)
     torch.testing.assert_close(copied_values, source_values)
     slot_blocks.release(key)
-    assert slot_manager.slot_policy.free == [[1, 0], [1, 0]]
+    assert slot_policy.free == [[1, 0], [1, 0]]
 
 
 def test_native_request_cannot_collide_with_a_registered_streaming_sequence():
@@ -197,7 +207,7 @@ def test_streaming_sequence_rejects_stale_adapter_after_id_reuse():
 
 
 def test_version_manager_rejects_native_reservation_before_registering_state():
-    manager = DiffusionKVCacheManager(DiffusionKVSlotPolicy(capacity=1, num_layers=1, blocks_per_slot=1, block_size=4))
+    manager = _slot_manager(DiffusionKVSlotPolicy(capacity=1, num_layers=1, blocks_per_slot=1, block_size=4))
     with pytest.raises(RuntimeError, match="version slots"):
         manager.reserve_request("image", (_request("image", 0),))
     with pytest.raises(RuntimeError, match="version slots"):

@@ -72,6 +72,29 @@ def _paged():
     return cache, ARDiffusionKVState(cache, "session", adapters, num_layers=1)
 
 
+def test_paged_forward_plan_reserves_every_chunk_before_attention():
+    cache, state = _paged()
+    task = PagedKVTask("positive", 8, True)
+
+    layers = state.prepare((task,))[0]
+    plan = state.last_execution_plan
+
+    assert plan is not None
+    assert plan.plan_id == "ar:session:1"
+    assert len(plan.reservations) == 1
+    reservation = plan.reservations[0]
+    assert reservation.allocation_id == "session:1:positive"
+    assert reservation.unit_tokens == 4
+    assert reservation.units == 2
+    assert reservation.num_tokens == 8
+    assert cache.blocks.block_ids(state.adapter("positive")) == tuple(list(group) for group in reservation.block_ids)
+
+    layers[0].forward_ctx.prepare(torch.device("cpu"), action_len=0, query_len=8)
+    assert layers[0].forward_ctx.current_video_block_ids == list(reservation.block_ids[0][:2])
+    state.publish((task,))
+    assert state.adapter("positive").completed_chunks == 2
+
+
 @pytest.mark.parametrize("kind", ["paged", "cell"])
 def test_real_backends_prepare_publish_finish_retained_release(kind):
     if kind == "paged":
@@ -96,6 +119,10 @@ def test_real_backends_prepare_publish_finish_retained_release(kind):
         noisy_layers: list[NoisyLayerContext] = _forward(state, (task,))[0]
         slots = noisy_layers[0].video_slots
         keys = noisy_layers[0].key_pool
+        execution_plan = state.last_execution_plan
+        assert execution_plan is not None
+        assert execution_plan.reservations[0].local_layer == cache.blocks.owner_layer((owner, *cell))
+        assert execution_plan.reservations[0].block_ids[0] == tuple(cache.blocks.block_ids((owner, *cell))[0])
         state.retain_history(owner, [cell])
         lifecycle = state
         history = (owner, *cell)
@@ -130,11 +157,11 @@ def test_shared_manager_owns_real_backend_history_and_release(kind):
         version = ("session", *cell)
         assert manager.active_histories["session"] is state
         assert cache.blocks.manager is manager
-        slots_before = tuple(tuple(free) for free in cache.cache_manager.slot_policy.free)
+        slots_before = tuple(tuple(free) for free in cache.slot_policy.free)
         manager.finish_request("session")
         assert not manager.active_histories
         assert cache.has_version(version)
-        assert slots_before == tuple(tuple(free) for free in cache.cache_manager.slot_policy.free)
+        assert slots_before == tuple(tuple(free) for free in cache.slot_policy.free)
     elif kind == "segmented":
         from tests.diffusion.ar_diffusion.test_segmented_kv import append, make_cache, make_state
 
@@ -161,7 +188,7 @@ def test_shared_manager_owns_real_backend_history_and_release(kind):
     assert not manager.sequences
     if kind == "cell":
         assert not cache.versions
-        assert all(len(free) == cache.capacity for free in cache.cache_manager.slot_policy.free)
+        assert all(len(free) == cache.capacity for free in cache.slot_policy.free)
     else:
         assert manager.native_manager.block_pool.get_num_free_blocks() == cache.managed_num_blocks - 1
 
@@ -212,7 +239,7 @@ def test_shared_manager_close_wait_failure_preserves_active_owners_for_retry():
     assert not manager.histories
     assert not manager.active_histories
     assert not cache.versions
-    assert all(len(free) == cache.capacity for free in cache.cache_manager.slot_policy.free)
+    assert all(len(free) == cache.capacity for free in cache.slot_policy.free)
 
 
 def test_shared_manager_binds_retained_noisy_history_to_the_new_invocation():

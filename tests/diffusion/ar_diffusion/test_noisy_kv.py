@@ -102,7 +102,7 @@ def test_reset_all_releases_versions():
     assert cache.has_version(key)
     state.reset_all()
     assert not cache.has_version(key)
-    assert all(len(stack) == cache.capacity for stack in cache.cache_manager.slot_policy.free)
+    assert all(len(stack) == cache.capacity for stack in cache.slot_policy.free)
 
 
 class _TransportSpy:
@@ -293,15 +293,15 @@ def test_per_layer_free_stacks_do_not_share_slots():
     # Fill every per-layer slot on block/layer 0.
     for i in range(cap):
         cache.allocate_version(("A", i, 0, 0))
-    assert len(cache.cache_manager.slot_policy.free[0]) == 0
+    assert len(cache.slot_policy.free[0]) == 0
     with pytest.raises(RuntimeError, match="layer=0"):
         cache.allocate_version(("A", cap, 0, 0))
     # Layer 1 still has a full free stack.
-    assert len(cache.cache_manager.slot_policy.free[1]) == cap
+    assert len(cache.slot_policy.free[1]) == cap
     for i in range(cap):
         cache.allocate_version(("A", i, 0, 1))
     assert len(cache.versions) == 2 * cap
-    assert len(cache.cache_manager.slot_policy.free[1]) == 0
+    assert len(cache.slot_policy.free[1]) == 0
 
 
 @pytest.mark.parametrize("chunk_tokens", [4, 8, 12])
@@ -595,7 +595,7 @@ def test_same_step_all_live_history_versions_fit_capacity(groups):
                 target.transport._copy_into(key, source.transport._tensor_dict(key, 1))
         for rank, state in enumerate(states):
             for layer in range(spec.num_layers):
-                live = state.cache.capacity - len(state.cache.cache_manager.slot_policy.free[layer])
+                live = state.cache.capacity - len(state.cache.slot_policy.free[layer])
                 peaks[rank][layer] = max(peaks[rank][layer], live)
                 assert live <= state.cache.capacity
             state.evict(tick)

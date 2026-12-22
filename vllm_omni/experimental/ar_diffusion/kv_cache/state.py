@@ -11,6 +11,11 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.diffusion_kv.reservation import (
+    DiffusionKVBlockReservation,
+    DiffusionKVExecutionPlan,
+    DiffusionKVReservationController,
+)
 from vllm_omni.experimental.ar_diffusion.kv_cache.conditioning import ConditioningKVScope
 from vllm_omni.experimental.ar_diffusion.kv_cache.first_block import FirstBlockKVSnapshot
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
@@ -71,6 +76,8 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self._committed: dict[str, int] = dict.fromkeys(expected, 0)
         self._paged_pending: dict[str, ARDiffusionPagedForwardContext | None] = dict.fromkeys(expected)
         self._paged_tasks: dict[str, PagedKVTask] = {}
+        self._execution_generation = 0
+        self._last_execution_plan: DiffusionKVExecutionPlan | None = None
         self._closed = False
         self._segments: dict[str, ARDiffusionSegmentedKVState] = {}
         self._worldkv_memories: dict[str, WorldKV] = {}
@@ -137,9 +144,42 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             pending = self._paged_pending.get(task.kv_branch)
             if pending is not None and pending.commit_current and pending._allocated_video and not pending._committed:
                 raise RuntimeError("AR-Diffusion paged context replaced before its managed current chunk was committed")
-        views = [self._prepare_paged_context(task.kv_branch, task.seq_len, task.commit_current) for task in tasks]
+        self._execution_generation += 1
+        reservations: dict[str, DiffusionKVBlockReservation] = {}
+        for task in tasks:
+            if not task.commit_current:
+                continue
+            reservation = self.kv_cache.reservations.reserve(
+                self.adapter(task.kv_branch),
+                allocation_id=f"{self.session_id}:{self._execution_generation}:{task.kv_branch}",
+                num_tokens=task.seq_len,
+                unit_tokens=self.kv_cache.spec.chunk_size,
+                units=task.seq_len // self.kv_cache.spec.chunk_size,
+            )
+            if reservation is None:
+                raise RuntimeError("AR-Diffusion KV pool exhausted while reserving a forward")
+            reservations[task.kv_branch] = reservation
+        self._last_execution_plan = DiffusionKVReservationController.execution_plan(
+            f"ar:{self.session_id}:{self._execution_generation}",
+            self._execution_generation,
+            tuple(reservations.values()),
+        )
+        views = [
+            self._prepare_paged_context(
+                task.kv_branch,
+                task.seq_len,
+                task.commit_current,
+                reservation=reservations.get(task.kv_branch),
+            )
+            for task in tasks
+        ]
         self._paged_tasks.update((task.kv_branch, task) for task in tasks)
         return views
+
+    @property
+    def last_execution_plan(self) -> DiffusionKVExecutionPlan | None:
+        """Most recent physical block grant prepared for this session."""
+        return self._last_execution_plan
 
     def publish(self, tasks: Sequence[PagedKVTask]) -> None:
         """Advance only the prepared branches after their successful forward."""
@@ -162,7 +202,12 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         return self.prepare((PagedKVTask(kv_branch, seq_len, commit_current),))[0]
 
     def _prepare_paged_context(
-        self, kv_branch: str, seq_len: int, commit_current: bool
+        self,
+        kv_branch: str,
+        seq_len: int,
+        commit_current: bool,
+        *,
+        reservation: DiffusionKVBlockReservation | None = None,
     ) -> list[ARDiffusionPagedLayerContext]:
         """Return per-layer paged attention contexts for one KV branch forward.
 
@@ -192,6 +237,7 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             max_video_tokens=int(
                 self.kv_cache.spec.sliding_window + self.kv_cache.spec.sink_chunks * self.kv_cache.spec.chunk_size
             ),
+            reservation=reservation,
         )
         self._paged_pending[kv_branch] = forward_ctx
         _log.debug(

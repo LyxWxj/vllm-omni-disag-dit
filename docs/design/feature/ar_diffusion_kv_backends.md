@@ -42,24 +42,29 @@ Backend-specific staging growth and model-private conditioning remain explicit.
 
 ## Shared cache manager
 
-`DiffusionKVCacheManager` owns sequence registration, block or slot allocation,
-retained-history registration, active-invocation ownership, LRU selection and
-release. MoT and AR sequences share one ID registry. The AR runner exposes the
-manager as `kv_cache_manager`.
+`DiffusionKVCacheManager` owns sequence registration, retained-history
+registration, active-invocation ownership, LRU selection and release. Its
+constructor always receives a `KVCacheConfig` and creates the native
+`KVCacheManager`. An allocation policy binds that native manager to one
+`DiffusionKVAllocationPrimitive`. The shared manager calls the primitive for
+owner validation, allocation, block-table lookup, release and layer lookup.
+MoT and AR sequences share one ID registry. The AR runner exposes the manager
+as `kv_cache_manager`.
 
 | Path | Allocation through the manager | History policy and attention view |
 | --- | --- | --- |
 | MoT prompt and CFG rows | `reserve_request` atomically reserves native vLLM sequence blocks | `publish_request` publishes stable prefixes and `DiffusionKVMetadata` describes worker rows |
-| AR frame window and sink | `register_sequence`, `allocate_sequence`, `publish_sequence`, `release_sequence` | `ChunkWindowManager` selects retained frames and compacts storage coordinates |
-| AR immutable segments | The same managed sequence operations, once per segment | `ARDiffusionSegmentedKVState` publishes complete segments and selects retained handles |
-| NoisyKV versions | `DiffusionKVSlotPolicy` allocates fixed slots through the shared block cache | `NoisyKVState` selects versions by chunk, denoise step, layer, completion and last use |
+| AR frame window and sink | `NativeSequenceKVPolicy` binds the native sequence allocator to the shared manager | `ChunkWindowManager` selects retained frames and compacts storage coordinates |
+| AR immutable segments | `NativeSequenceKVPolicy` binds the native sequence allocator to the shared manager | `ARDiffusionSegmentedKVState` publishes complete segments and selects retained handles |
+| NoisyKV versions | `DiffusionKVSlotPolicy.primitive(native_manager)` allocates fixed slots in the configured block-ID range | `NoisyKVState` selects versions by chunk, denoise step, layer, completion and last use |
 
-Window and segment branches use the manager's native vLLM block pool. NoisyKV
-uses layer-local fixed-capacity slots, with each slot covering contiguous blocks
-in `DiffusionKVBlockStorage`. `DiffusionKVBlockCache` binds both manager
-policies to the same allocation, block-table and layer-storage primitives. Its
-`owner_span` and `copy_into` operations provide zero-copy K/V views for NoisyKV
-transport while AR-Diffusion uses the same block tables and flat layer views.
+Window and segment branches allocate from the native vLLM block pool. NoisyKV
+uses layer-local fixed-capacity slots, with each slot covering contiguous block
+IDs in its `KVCacheConfig` and contiguous storage in `DiffusionKVBlockStorage`.
+`DiffusionKVBlockCache` sees only the manager's allocation primitive when it
+resolves owners, block tables and layers. Its `owner_span` and `copy_into`
+operations provide zero-copy K/V views for NoisyKV transport while AR-Diffusion
+uses the same block tables and flat layer views.
 
 `get_or_create_history` registers and orders retained owners. The runner's
 `_sessions` and the Noisy cache's `_active_states` expose the manager's existing
@@ -67,6 +72,15 @@ registries. `finish_request(owner)` preserves policy-selected history, and
 `release_history(owner)` releases the owner's storage. A failed transport wait
 keeps its history entry and slots available for a cleanup retry. Closing the
 manager retires registered histories, sequences and slots.
+
+`DiffusionKVReservationController` packages physical tables as
+`DiffusionKVBlockReservation` entries inside a `DiffusionKVExecutionPlan`.
+AR paged preparation reserves the complete `seq_len` span, so one plan entry
+records the fixed chunk size, chunk count, and exact table consumed by the
+attention context. NoisyKV preparation records the block table for each Cell
+write. The Runner exposes the latest Worker-side plan for inspection. Plan
+creation and allocation are still Worker-owned. Scheduler generation of these
+plans and delivery through the Scheduler-to-Worker envelope remain future work.
 
 `ARDiffusionKVCache` supplies model geometry, memory sizing, scratch and staging
 buffers, cross-attention storage and attention views. It delegates managed
@@ -167,6 +181,9 @@ CPU tests do not validate distributed NCCL ordering, real model quality,
 throughput or long-running stability.
 
 Scheduler-owned reservations, per-rank grants and same-Session service queuing
-are deferred. Existing prefix/CFG/connector ownership is unchanged. Distributed
-model validation and matched quality/performance acceptance remain required
-before advertising those configurations as validated.
+are deferred. The common plan format is the proposed handoff boundary. A
+Scheduler integration needs model-specific chunk or Cell counts and the
+rank-local pool geometry before it can produce grants. Existing
+prefix/CFG/connector ownership is unchanged. Distributed model validation and
+matched quality/performance acceptance remain required before advertising
+those configurations as validated.
