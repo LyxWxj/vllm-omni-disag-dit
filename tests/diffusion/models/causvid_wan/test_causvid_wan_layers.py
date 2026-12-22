@@ -491,7 +491,7 @@ def test_pipeline_rejects_token_count_change_before_admission(shape):
         with pytest.raises(ValueError, match="does not match preallocated NoisyKV"):
             pipeline.forward(req)
     assert pipeline.block_size == pipeline.max_chunk_tokens == cache.spec.max_chunk_tokens == 16
-    assert not ctx.pending and not ctx.inflight and not cache.pool.keys
+    assert not ctx.pending and not ctx.inflight and not cache.versions
 
 
 def test_latent_adapter_g_gt1_packs_hidden_and_advances_on_last_only():

@@ -360,7 +360,7 @@ def test_executor_releases_versions_when_forward_raises():
 
     assert not ctx.inflight
     assert not ctx.pending
-    assert len(cache.pool.keys) == 0
+    assert len(cache.versions) == 0
 
 
 @pytest.mark.parametrize("groups", [1, 2])

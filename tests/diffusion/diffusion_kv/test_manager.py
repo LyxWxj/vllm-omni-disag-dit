@@ -7,6 +7,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor
+from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockCache
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVAdmissionError, DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVSlotPolicy
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVContext, DiffusionKVRequest
@@ -111,6 +112,53 @@ def test_version_allocation_checks_capacity_before_claiming_a_slot():
         manager.allocate(("A", 0, 0, 0), 9)
     assert not policy.keys
     assert policy.free == [[0], [0]]
+
+
+def test_shared_block_cache_exposes_native_and_version_owner_spans():
+    native_manager = _manager(8)
+    native_blocks = DiffusionKVBlockCache(native_manager)
+    native_blocks.allocate_storage(
+        num_blocks=8,
+        tokens_per_block=BLOCK_SIZE,
+        num_layers=1,
+        num_heads=2,
+        head_dim=8,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+        zero_block_ids=(0,),
+    )
+    request = _request("native", 0)
+    native_manager.register_sequence(request)
+    assert native_blocks.allocate(request, BLOCK_SIZE)
+    native_keys, native_values = native_blocks.owner_span(request, 1, layer_idx=0)
+    assert native_keys.shape == (1, BLOCK_SIZE, 2, 8)
+    assert native_values.shape == native_keys.shape
+    native_manager.release(request)
+
+    slot_manager = DiffusionKVCacheManager(
+        DiffusionKVSlotPolicy(capacity=2, num_layers=2, blocks_per_slot=2, block_size=BLOCK_SIZE, layer_offset=3)
+    )
+    slot_blocks = DiffusionKVBlockCache(slot_manager)
+    slot_blocks.allocate_storage(
+        num_blocks=4,
+        tokens_per_block=BLOCK_SIZE,
+        num_layers=2,
+        num_heads=2,
+        head_dim=8,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    key = ("version", 0, 0, 3)
+    assert slot_blocks.allocate(key, 2 * BLOCK_SIZE)
+    assert slot_blocks.owner_layer(key) == 0
+    source_keys = torch.full((1, BLOCK_SIZE, 2, 8), 3.0)
+    source_values = torch.full_like(source_keys, 4.0)
+    slot_blocks.copy_into(key, source_keys, source_values, layer_idx=1)
+    copied_keys, copied_values = slot_blocks.owner_span(key, 1, layer_idx=1)
+    torch.testing.assert_close(copied_keys, source_keys)
+    torch.testing.assert_close(copied_values, source_values)
+    slot_blocks.release(key)
+    assert slot_manager.slot_policy.free == [[1, 0], [1, 0]]
 
 
 def test_native_request_cannot_collide_with_a_registered_streaming_sequence():

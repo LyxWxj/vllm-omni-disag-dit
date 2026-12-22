@@ -190,7 +190,7 @@ delegate to Pipeline `forward`, which admits via `admit_cell_request`, runs
 `run_cell_pipeline` to completion, then `emit_cell_output`. A batch may not
 schedule two requests on the same session id (batch-wide reset would otherwise
 run before per-request execution). Admit / drop / fail-closed cleanup prevent
-mid-request leaks of `VersionPool` slots.
+mid-request leaks of shared diffusion KV slots.
 `streaming_output=True` enables `async_chunk_decode`; non-streaming requests
 can opt into decode overlap with `extra_args.async_chunk_decode=True`.
 Decode requires a vertical topology or `S=1, G=1`, with a non-tiled,
@@ -230,7 +230,7 @@ context.
 | | |
 | --- | --- |
 | Unit | K/V for `(req, c, s, b)` — one block |
-| Storage | Per-layer `VersionPool` from `ARDiffusionNoisyKVSpec` |
+| Storage | `DiffusionKVBlockCache` over layer-local fixed slots from `ARDiffusionNoisyKVSpec` |
 | Transport | Planned PP-group P2P; post on cell complete |
 | Eviction | `last_use` per cell; no in-place overwrite of live sends |
 

@@ -107,7 +107,7 @@ def test_persistent_single_chunk_same_step_writes_and_retains_its_sink():
     recorder = _run(cache, "session", plan, persist=True)
 
     assert (0, 1, 0) in produced, "persistent request skipped the clean sink"
-    assert ("session", 0, 1, 0) in cache.pool.keys, "the sink was not retained for continuation"
+    assert ("session", 0, 1, 0) in cache.versions, "the sink was not retained for continuation"
     assert len(recorder.seq_lens) == 2, "persistent admission must execute the noisy cell and clean sink"
     assert (0, 1, 0) in clean_history_cells(schedule, num_blocks=1)
 
@@ -120,7 +120,7 @@ def test_single_chunk_same_step_continuation_reads_sink_within_view_width():
     prior = expected_prior_cells(continuation)
 
     assert prior == frozenset({(0, 1, 0), (2, 0, 0), (3, 0, 0)})
-    assert {("session", *cell) for cell in prior} <= set(cache.pool.keys)
+    assert {("session", *cell) for cell in prior} <= set(cache.versions)
     plan = build_cell_plan(continuation, prior_history=prior)
     recorder = _run(cache, "session", plan, persist=True)
 

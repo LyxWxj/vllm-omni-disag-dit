@@ -120,8 +120,8 @@ class ARDiffusionSegmentedKVState:
             if self._retained:
                 slots = torch.cat([self._allocations[handle].slots for handle in self._retained])
                 for index, (key, value) in enumerate(staging.layers):
-                    torch.index_select(self.cache._k_pools[index], 0, slots, out=key[: self.history_tokens])
-                    torch.index_select(self.cache._v_pools[index], 0, slots, out=value[: self.history_tokens])
+                    torch.index_select(self.cache.blocks.key_pools[index], 0, slots, out=key[: self.history_tokens])
+                    torch.index_select(self.cache.blocks.value_pools[index], 0, slots, out=value[: self.history_tokens])
                 self.history_gathers += 1
             staging.owner, staging.revision = self, self._revision
         self._prepared = (int(media_tokens), int(condition_tokens))
@@ -267,7 +267,9 @@ class ARDiffusionSegmentedKVState:
             for layer, (key, value) in enumerate(layers):
                 self._validate_layer(layer)
                 for source, buffer, pool in zip(
-                    (key, value), staging.layers[layer], (self.cache._k_pools[layer], self.cache._v_pools[layer])
+                    (key, value),
+                    staging.layers[layer],
+                    (self.cache.blocks.key_pools[layer], self.cache.blocks.value_pools[layer]),
                 ):
                     if (
                         source.device.type != "cpu"
@@ -304,8 +306,8 @@ class ARDiffusionSegmentedKVState:
         key_rows, value_rows = key[start:end], value[start:end]
         if start and key.device.type == "npu":
             key_rows, value_rows = key_rows.clone(), value_rows.clone()
-        self.cache._k_pools[layer_idx].index_copy_(0, pending.slots, key_rows)
-        self.cache._v_pools[layer_idx].index_copy_(0, pending.slots, value_rows)
+        self.cache.blocks.key_pools[layer_idx].index_copy_(0, pending.slots, key_rows)
+        self.cache.blocks.value_pools[layer_idx].index_copy_(0, pending.slots, value_rows)
         pending.written_layers.add(layer_idx)
 
     def _validate_retention(self, handles: Sequence[SegmentHandle]) -> tuple[SegmentHandle, ...]:

@@ -91,20 +91,18 @@ def test_capacity_accepts_complete_schedule_budget(extra_bytes):
 
 def test_reset_all_releases_versions():
     cache = _cache()
-    layer_storage = cache.pool.storage[0]
-    flat_keys, flat_values = cache.pool.k_pools[0], cache.pool.v_pools[0]
-    assert layer_storage.keys is cache.pool.kv_pools[0][0]
-    assert layer_storage.values is cache.pool.kv_pools[0][1]
+    layer_storage = cache.blocks.layers[0]
+    flat_keys, flat_values = cache.blocks.key_pools[0], cache.blocks.value_pools[0]
+    assert cache.blocks.layer_storage(0) is layer_storage
     assert layer_storage.keys.untyped_storage().data_ptr() == flat_keys.untyped_storage().data_ptr()
     assert layer_storage.values.untyped_storage().data_ptr() == flat_values.untyped_storage().data_ptr()
     state = NoisyKVState(cache)
     key = ("A", 0, 0, 0)
-    cache.pool.alloc(key)
-    assert cache.pool.has(key)
+    cache.allocate_version(key)
+    assert cache.has_version(key)
     state.reset_all()
-    assert not cache.pool.has(key)
-    assert cache.pool.has_free
-    assert all(len(stack) == cache.capacity for stack in cache.pool.free)
+    assert not cache.has_version(key)
+    assert all(len(stack) == cache.capacity for stack in cache.cache_manager.slot_policy.free)
 
 
 class _TransportSpy:
@@ -116,12 +114,12 @@ class _TransportSpy:
         self.events: list[str] = []
 
     def wait_sends(self) -> None:
-        assert self._pool.has(self._key)
+        assert self._pool.has_version(self._key)
         self.events.append("send complete")
 
     def discard(self, version) -> None:
         assert version == self._key
-        assert self._pool.has(self._key)
+        assert self._pool.has_version(self._key)
         self.events.append("receive complete")
 
 
@@ -155,21 +153,21 @@ def test_finish_request_preserves_only_retained_history():
     temporary = ("A", 1, 0, 0)
     other = ("B", 0, 0, 0)
     for key in (history, temporary, other):
-        cache.pool.alloc(key)
+        cache.allocate_version(key)
     state.retain_history("A", [(0, 0, 0)])
     lifecycle.finish_request("A")
     lifecycle.finish_request("A")
-    assert cache.pool.has(history)
-    assert not cache.pool.has(temporary)
-    assert cache.pool.has(other)
+    assert cache.has_version(history)
+    assert not cache.has_version(temporary)
+    assert cache.has_version(other)
     # Mainline continuation reuses retained history through an explicitly bound plan.
     state.begin_request("A", plan, chunk_tokens=4)
-    assert cache.pool.has(history)
+    assert cache.has_version(history)
     lifecycle.finish_request("A")
     lifecycle.release_history("A")
     lifecycle.release_history("A")
-    assert not cache.pool.has(history)
-    assert cache.pool.has(other)
+    assert not cache.has_version(history)
+    assert cache.has_version(other)
     state.begin_request("A", plan, chunk_tokens=4)
 
 
@@ -181,24 +179,24 @@ def test_expired_kv_is_released_once_per_request(monkeypatch):
     state.begin_request("A", plan, chunk_tokens=4)
     state.begin_request("B", plan, chunk_tokens=4, t0=3)
     first, second = ("A", *version), ("B", *version)
-    cache.pool.alloc(first)
-    cache.pool.alloc(second)
-    release = cache.pool.release
+    cache.allocate_version(first)
+    cache.allocate_version(second)
+    release = cache.blocks.release
     released = []
 
     def record_release(key):
         released.append(key)
         release(key)
 
-    monkeypatch.setattr(cache.pool, "release", record_release)
+    monkeypatch.setattr(cache.blocks, "release", record_release)
 
     # The first request skips its exact expiry tick. The second is still live.
     state.evict(last_use + 1)
-    assert not cache.pool.has(first)
-    assert cache.pool.has(second)
+    assert not cache.has_version(first)
+    assert cache.has_version(second)
     state.evict(last_use + 3)
     state.evict(last_use + 4)
-    assert not cache.pool.has(second)
+    assert not cache.has_version(second)
     assert [key for key in released if key in (first, second)] == [first, second]
 
 
@@ -209,14 +207,14 @@ def test_retained_history_survives_last_use_eviction():
     state.begin_request("A", plan, chunk_tokens=4)
     version, last = next(iter(plan.last_use(0).items()))
     key = ("A", *version)
-    cache.pool.alloc(key)
+    cache.allocate_version(key)
     state.retain_history("A", [version])
     state.evict(last)
-    assert cache.pool.has(key)
+    assert cache.has_version(key)
     with pytest.raises(RuntimeError, match="Finish"):
         state.release_history("A")
     state.end_request("A", retain=())
-    assert not cache.pool.has(key)
+    assert not cache.has_version(key)
 
 
 def test_retain_history_validation_is_atomic():
@@ -227,11 +225,11 @@ def test_retain_history_validation_is_atomic():
         state.retain_history("A", [])
     state.begin_request("A", plan, chunk_tokens=4)
     key = ("A", 0, 0, 0)
-    cache.pool.alloc(key)
+    cache.allocate_version(key)
     with pytest.raises(ValueError, match="nonresident"):
         state.retain_history("A", [(0, 0, 0), (1, 0, 0)])
     state.finish_request("A")
-    assert not cache.pool.has(key)
+    assert not cache.has_version(key)
 
 
 def test_reset_all_releases_finished_request_history():
@@ -240,13 +238,13 @@ def test_reset_all_releases_finished_request_history():
     plan = _history_plan()
     state.begin_request("A", plan, chunk_tokens=4)
     key = ("A", 0, 0, 0)
-    cache.pool.alloc(key)
+    cache.allocate_version(key)
     state.retain_history("A", [(0, 0, 0)])
     state.finish_request("A")
-    cache.pool.alloc(("orphan", 0, 0, 0))
+    cache.allocate_version(("orphan", 0, 0, 0))
     cache.bind_session_structure("empty", ())
     state.reset_all()
-    assert not cache.pool.keys
+    assert not cache.versions
     assert not cache.cache_manager.histories
     assert not cache.cache_manager.active_histories
     assert not cache._session_structural_keys
@@ -258,16 +256,16 @@ def test_history_release_waits_for_transport_before_pool_reuse(monkeypatch):
     state = NoisyKVState(cache)
     state.begin_request("A", _history_plan(), chunk_tokens=4)
     key = ("A", 0, 0, 0)
-    cache.pool.alloc(key)
+    cache.allocate_version(key)
     state.retain_history("A", [(0, 0, 0)])
     state.finish_request("A")
-    recorder = _TransportSpy(cache.pool, key)
+    recorder = _TransportSpy(cache, key)
 
     monkeypatch.setattr(cache.transport, "wait_sends", recorder.wait_sends)
     monkeypatch.setattr(cache.transport, "discard", recorder.discard)
     state.release_history("A")
     assert recorder.events == ["send complete", "receive complete"]
-    assert not cache.pool.has(key)
+    assert not cache.has_version(key)
 
 
 def test_history_release_failure_keeps_storage_for_retry(monkeypatch):
@@ -275,7 +273,7 @@ def test_history_release_failure_keeps_storage_for_retry(monkeypatch):
     state = NoisyKVState(cache)
     state.begin_request("A", _history_plan(), chunk_tokens=4)
     key = ("A", 0, 0, 0)
-    cache.pool.alloc(key)
+    cache.allocate_version(key)
     state.retain_history("A", [(0, 0, 0)])
     state.finish_request("A")
 
@@ -283,9 +281,9 @@ def test_history_release_failure_keeps_storage_for_retry(monkeypatch):
         patch.setattr(cache.transport, "wait_sends", _FailingWaitSends())
         with pytest.raises(RuntimeError, match="transport failure"):
             state.release_history("A")
-    assert cache.pool.has(key)
+    assert cache.has_version(key)
     state.release_history("A")
-    assert not cache.pool.has(key)
+    assert not cache.has_version(key)
 
 
 def test_per_layer_free_stacks_do_not_share_slots():
@@ -294,30 +292,30 @@ def test_per_layer_free_stacks_do_not_share_slots():
     cap = cache.capacity
     # Fill every per-layer slot on block/layer 0.
     for i in range(cap):
-        cache.pool.alloc(("A", i, 0, 0))
-    assert len(cache.pool.free[0]) == 0
+        cache.allocate_version(("A", i, 0, 0))
+    assert len(cache.cache_manager.slot_policy.free[0]) == 0
     with pytest.raises(RuntimeError, match="layer=0"):
-        cache.pool.alloc(("A", cap, 0, 0))
+        cache.allocate_version(("A", cap, 0, 0))
     # Layer 1 still has a full free stack.
-    assert len(cache.pool.free[1]) == cap
+    assert len(cache.cache_manager.slot_policy.free[1]) == cap
     for i in range(cap):
-        cache.pool.alloc(("A", i, 0, 1))
-    assert len(cache.pool.keys) == 2 * cap
-    assert len(cache.pool.free[1]) == 0
+        cache.allocate_version(("A", i, 0, 1))
+    assert len(cache.versions) == 2 * cap
+    assert len(cache.cache_manager.slot_policy.free[1]) == 0
 
 
 @pytest.mark.parametrize("chunk_tokens", [4, 8, 12])
-@pytest.mark.parametrize("write_slot", [0, 1, 3])
-def test_cached_write_slots_match_compute_slot_mapping(chunk_tokens, write_slot):
+@pytest.mark.parametrize("start_block", [0, 3, 9])
+def test_cached_write_slots_match_compute_slot_mapping(chunk_tokens, start_block):
     cache = _cache(max_chunk_tokens=12)
     state = NoisyKVState(cache)
     device = torch.device("cpu")
-    got = state._cached_write_slots(write_slot, chunk_tokens, device)
-    write_blocks = cache.pool.block_ids(write_slot)[: chunk_tokens // cache.pool.block_size]
-    expect = compute_slot_mapping(write_blocks, torch.arange(chunk_tokens, dtype=torch.long), cache.pool.block_size)
+    got = state._cached_write_slots(start_block, chunk_tokens, device)
+    write_blocks = list(range(start_block, start_block + chunk_tokens // cache.spec.block_size))
+    expect = compute_slot_mapping(write_blocks, torch.arange(chunk_tokens, dtype=torch.long), cache.spec.block_size)
     torch.testing.assert_close(got, expect)
     # Second call hits cache (same tensor object).
-    assert state._cached_write_slots(write_slot, chunk_tokens, device) is got
+    assert state._cached_write_slots(start_block, chunk_tokens, device) is got
 
 
 def test_prepare_evict_releases_last_use():
@@ -349,7 +347,7 @@ def test_prepare_evict_releases_last_use():
     before = state.resident_versions
     state.evict(2)
     assert state.resident_versions < before or (0, 0, 0) not in [
-        (k[1], k[2], k[3]) for k in cache.pool.keys if k[0] == "A"
+        (k[1], k[2], k[3]) for k in cache.versions if k[0] == "A"
     ]
 
 
@@ -428,10 +426,10 @@ def test_attention_reads_only_valid_version_pages(stages, ordering, chunk, chunk
     task = (chunk, 0, 0)
     sources = plan.sources(task, 0)
     assert len(sources) == chunk
-    source_slots = [cache.pool.alloc(("A", *src.version)) for src in sources]
+    source_blocks = [cache.allocate_version(("A", *src.version)) for src in sources]
     # Keep an unselected version of the same chunk resident; reads must still follow the plan.
     first_chunk, first_step, first_block = sources[0].version
-    cache.pool.alloc(("A", first_chunk, (first_step + 1) % 3, first_block))
+    cache.allocate_version(("A", first_chunk, (first_step + 1) % 3, first_block))
     contexts = state.prepare((("A", task),))[0]
     generator = torch.Generator().manual_seed(42)
     shape = (chunk_tokens, cache.spec.num_kv_heads, cache.spec.head_size)
@@ -440,8 +438,8 @@ def test_attention_reads_only_valid_version_pages(stages, ordering, chunk, chunk
         context.value_pool.zero_()
         unused = torch.ones(context.key_pool.shape[0], dtype=torch.bool)
         keys, values = [], []
-        for slot in source_slots:
-            start = slot * cache.spec.max_chunk_tokens
+        for blocks in source_blocks:
+            start = blocks[0] * cache.spec.block_size
             key = torch.randn(shape, generator=generator)
             value = torch.randn(shape, generator=generator)
             context.key_pool[start : start + chunk_tokens] = key
@@ -518,25 +516,25 @@ def test_same_step_sink_cache_lifetime_and_attention_window(history):
             if task is None:
                 continue
             context = state.prepare((("A", task),))[0][0]
-            pool = state.cache.pool
+            cache = state.cache
             for src in plan.sources(task, rank):
                 key = ("A", *src.version)
-                k, v = pool.kv_block_views(key, 1)
+                k, v = cache.version_views(key, 1)
                 expected = 1000 + 100 * src.version[0] + 10 * src.version[1] + src.version[2]
                 torch.testing.assert_close(k, torch.full_like(k, expected))
                 torch.testing.assert_close(v, torch.full_like(v, -expected))
             assert context.seq_len == (len(plan.sources(task, rank)) + 1) * 4
             key = ("A", *task)
-            k, v = pool.kv_block_views(key, 1)
+            k, v = cache.version_views(key, 1)
             value = 1000 + 100 * task[0] + 10 * task[1] + task[2]
             k.fill_(value)
             v.fill_(-value)
         for xfer in plan.transfers(tick):
             key = ("A", *xfer.version)
-            source = states[xfer.src].cache.pool
-            target = states[xfer.dst].cache.pool
-            target.alloc(key)
-            target.copy_into(key, source.tensor_dict(key, 1))
+            source = states[xfer.src].cache
+            target = states[xfer.dst].cache
+            target.allocate_version(key)
+            target.transport._copy_into(key, source.transport._tensor_dict(key, 1))
         for state in states:
             state.evict(tick)
     for state in states:
@@ -591,16 +589,16 @@ def test_same_step_all_live_history_versions_fit_capacity(groups):
         for transfer in plan.transfers(tick):
             for req in ("A", "B"):
                 key = (req, *transfer.version)
-                source = states[transfer.src].cache.pool
-                target = states[transfer.dst].cache.pool
-                target.alloc(key)
-                target.copy_into(key, source.tensor_dict(key, 1))
+                source = states[transfer.src].cache
+                target = states[transfer.dst].cache
+                target.allocate_version(key)
+                target.transport._copy_into(key, source.transport._tensor_dict(key, 1))
         for rank, state in enumerate(states):
             for layer in range(spec.num_layers):
-                live = state.cache.capacity - len(state.cache.pool.free[layer])
+                live = state.cache.capacity - len(state.cache.cache_manager.slot_policy.free[layer])
                 peaks[rank][layer] = max(peaks[rank][layer], live)
                 assert live <= state.cache.capacity
             state.evict(tick)
     for rank, state in enumerate(states):
-        assert not state.cache.pool.keys
+        assert not state.cache.versions
         assert all(peak > 0 for peak in peaks[rank])

@@ -165,7 +165,7 @@ def test_ragged_pages_match_dense_attention_without_padding(lengths):
     owner = make_state(cache)
     state = owner.segmented("main")
     # Uninitialized tails must never appear in exact-token history views.
-    for pool in cache._k_pools + cache._v_pools:
+    for pool in cache.blocks.key_pools + cache.blocks.value_pools:
         pool.fill_(float("nan"))
     handles = append(state, lengths, offset=2)
     assert free - cache.manager.block_pool.get_num_free_blocks() == sum((n + 15) // 16 for n in lengths)
@@ -213,7 +213,7 @@ def test_noisy_steps_reuse_history_and_never_mutate_committed_pages():
     cache = make_cache()
     state = make_state(cache).segmented("main")
     append(state, (3, 5))
-    pool_before = [pool.clone() for pool in cache._k_pools + cache._v_pools]
+    pool_before = [pool.clone() for pool in cache.blocks.key_pools + cache.blocks.value_pools]
     pointers = [(key.data_ptr(), value.data_ptr()) for key, value in state._staging().layers]
     for step in range(4):
         state.prepare_layer_views(4, 2)
@@ -221,7 +221,7 @@ def test_noisy_steps_reuse_history_and_never_mutate_committed_pages():
             state.assemble(layer, rows(2), rows(2), rows(4, step), rows(4, step))
     assert state.history_gathers == 1
     assert pointers == [(key.data_ptr(), value.data_ptr()) for key, value in state._staging().layers]
-    for before, after in zip(pool_before, cache._k_pools + cache._v_pools):
+    for before, after in zip(pool_before, cache.blocks.key_pools + cache.blocks.value_pools):
         torch.testing.assert_close(before, after, equal_nan=True)
 
 
@@ -453,7 +453,7 @@ def test_initial_peer_allocation_failure_releases_successful_rank_storage(monkey
     with pytest.raises(RuntimeError, match="pool allocation failed"):
         make_cache(agree_staging_allocation=lambda _: False)
     cache = allocated[0]
-    assert not cache._k_pools and not cache._v_pools and not cache._kv_pools
+    assert not cache.blocks.key_pools and not cache.blocks.value_pools and not cache.blocks.layers
     assert not cache.segmented_staging
 
 

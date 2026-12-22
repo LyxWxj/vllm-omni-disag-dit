@@ -248,8 +248,8 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         slots = slots.to(self.kv_cache.device)
         layers = []
         for layer in range(self.num_layers):
-            key = self.kv_cache._k_pools[layer].index_select(0, slots).cpu().contiguous()
-            value = self.kv_cache._v_pools[layer].index_select(0, slots).cpu().contiguous()
+            key = self.kv_cache.blocks.key_pools[layer].index_select(0, slots).cpu().contiguous()
+            value = self.kv_cache.blocks.value_pools[layer].index_select(0, slots).cpu().contiguous()
             layers.append((key, value))
         return tuple(layers)
 

@@ -52,12 +52,14 @@ manager as `kv_cache_manager`.
 | MoT prompt and CFG rows | `reserve_request` atomically reserves native vLLM sequence blocks | `publish_request` publishes stable prefixes and `DiffusionKVMetadata` describes worker rows |
 | AR frame window and sink | `register_sequence`, `allocate_sequence`, `publish_sequence`, `release_sequence` | `ChunkWindowManager` selects retained frames and compacts storage coordinates |
 | AR immutable segments | The same managed sequence operations, once per segment | `ARDiffusionSegmentedKVState` publishes complete segments and selects retained handles |
-| NoisyKV versions | `reserve_slot` and `release_slot` use `DiffusionKVSlotPolicy` | `NoisyKVState` selects versions by chunk, denoise step, layer, completion and last use |
+| NoisyKV versions | `DiffusionKVSlotPolicy` allocates fixed slots through the shared block cache | `NoisyKVState` selects versions by chunk, denoise step, layer, completion and last use |
 
 Window and segment branches use the manager's native vLLM block pool. NoisyKV
 uses layer-local fixed-capacity slots, with each slot covering contiguous blocks
-in `DiffusionKVBlockStorage`. Its transport and attention writers obtain slots
-through `VersionPool`, which delegates ownership to the shared manager.
+in `DiffusionKVBlockStorage`. `DiffusionKVBlockCache` binds both manager
+policies to the same allocation, block-table and layer-storage primitives. Its
+`owner_span` and `copy_into` operations provide zero-copy K/V views for NoisyKV
+transport while AR-Diffusion uses the same block tables and flat layer views.
 
 `get_or_create_history` registers and orders retained owners. The runner's
 `_sessions` and the Noisy cache's `_active_states` expose the manager's existing

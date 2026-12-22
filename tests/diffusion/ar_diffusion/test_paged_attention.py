@@ -144,7 +144,12 @@ def test_sp2_fast_path_requires_explicit_opt_in_and_supported_geometry(heads):
             return True
 
     pool = torch.empty((160, heads, 128), dtype=torch.bfloat16).as_subclass(MockCudaPool)
-    cache = SimpleNamespace(block_size=160, superpage_size=160, history_staging=[], _k_pools=[pool], _v_pools=[pool])
+    cache = SimpleNamespace(
+        block_size=160,
+        superpage_size=160,
+        history_staging=[],
+        blocks=SimpleNamespace(key_pools=[pool], value_pools=[pool]),
+    )
     ctx = paged_attention_module.ARDiffusionPagedForwardContext(
         cache,
         None,
@@ -463,8 +468,8 @@ def _commit_video_span(
     ctx.ensure_video_slots(device)
     k = torch.randn(1, span, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
     v = torch.randn(1, span, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
-    kv._k_pools[0][ctx.current_video_slot_mapping] = k[0]
-    kv._v_pools[0][ctx.current_video_slot_mapping] = v[0]
+    kv.blocks.key_pools[0][ctx.current_video_slot_mapping] = k[0]
+    kv.blocks.value_pools[0][ctx.current_video_slot_mapping] = v[0]
     st.commit_paged_context(kv_branch)
     return k, v
 
@@ -546,16 +551,16 @@ def test_paged_attention_matches_dense_reference_cpu(history_chunks, action_len,
     ctx.ensure_video_slots(device)
     current_k = torch.randn(1, BLOCK, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
     current_v = torch.randn(1, BLOCK, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
-    kv._k_pools[0][ctx.current_video_slot_mapping] = current_k[0]
-    kv._v_pools[0][ctx.current_video_slot_mapping] = current_v[0]
+    kv.blocks.key_pools[0][ctx.current_video_slot_mapping] = current_k[0]
+    kv.blocks.value_pools[0][ctx.current_video_slot_mapping] = current_v[0]
 
     action_k = action_v = None
     if action_len:
         ctx.ensure_action_slots(action_len, device)
         action_k = torch.randn(1, action_len, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
         action_v = torch.randn(1, action_len, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
-        kv._k_pools[0][ctx.action_slot_mapping] = action_k[0]
-        kv._v_pools[0][ctx.action_slot_mapping] = action_v[0]
+        kv.blocks.key_pools[0][ctx.action_slot_mapping] = action_k[0]
+        kv.blocks.value_pools[0][ctx.action_slot_mapping] = action_v[0]
 
     query = torch.randn(1, BLOCK + action_len, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
     block_table, query_start_loc, seq_lens, max_query_len, max_seq_len = ctx.build_block_table(
@@ -622,8 +627,8 @@ def test_staged_reuse_refreshes_the_current_blocks_at_their_live_offset(monkeypa
 
     def probe(step: int):
         # Each probe of the block writes new current K/V, then stages.
-        kv._k_pools[0][ctx.current_video_slot_mapping] = torch.full((BLOCK, N_HEADS, HEAD_DIM), float(step))
-        kv._v_pools[0][ctx.current_video_slot_mapping] = torch.full((BLOCK, N_HEADS, HEAD_DIM), -float(step))
+        kv.blocks.key_pools[0][ctx.current_video_slot_mapping] = torch.full((BLOCK, N_HEADS, HEAD_DIM), float(step))
+        kv.blocks.value_pools[0][ctx.current_video_slot_mapping] = torch.full((BLOCK, N_HEADS, HEAD_DIM), -float(step))
         # Store the metadata on the context the way prepare() does.
         (ctx.block_table, ctx.query_start_loc, ctx.seq_lens, ctx.max_query_len, ctx.max_seq_len) = (
             ctx.build_block_table(action_len=0, query_len=BLOCK, device=device)
@@ -821,10 +826,10 @@ def test_prepare_is_idempotent_and_layers_share_metadata():
     assert i0.block_table is i1.block_table
     assert i0.seq_lens is i1.seq_lens
     assert i0.video_slots is i1.video_slots
-    assert i0.key_pool is kv._k_pools[0]
-    assert i0.value_pool is kv._v_pools[0]
-    assert i1.key_pool is kv._k_pools[1]
-    assert i1.value_pool is kv._v_pools[1]
+    assert i0.key_pool is kv.blocks.key_pools[0]
+    assert i0.value_pool is kv.blocks.value_pools[0]
+    assert i1.key_pool is kv.blocks.key_pools[1]
+    assert i1.value_pool is kv.blocks.value_pools[1]
 
 
 @pytest.mark.cpu
@@ -950,16 +955,16 @@ def test_a_ragged_chunk_still_matches_the_dense_reference(commit_current, action
 
     current_k = torch.randn(1, RAGGED_CHUNK, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
     current_v = torch.randn(1, RAGGED_CHUNK, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
-    kv._k_pools[0][ctx.current_video_slot_mapping] = current_k[0]
-    kv._v_pools[0][ctx.current_video_slot_mapping] = current_v[0]
+    kv.blocks.key_pools[0][ctx.current_video_slot_mapping] = current_k[0]
+    kv.blocks.value_pools[0][ctx.current_video_slot_mapping] = current_v[0]
 
     action_k = action_v = None
     if action_len:
         ctx.ensure_action_slots(action_len, device)
         action_k = torch.randn(1, action_len, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
         action_v = torch.randn(1, action_len, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
-        kv._k_pools[0][ctx.action_slot_mapping] = action_k[0]
-        kv._v_pools[0][ctx.action_slot_mapping] = action_v[0]
+        kv.blocks.key_pools[0][ctx.action_slot_mapping] = action_k[0]
+        kv.blocks.value_pools[0][ctx.action_slot_mapping] = action_v[0]
 
     query = torch.randn(1, RAGGED_CHUNK + action_len, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
     block_table, query_start_loc, seq_lens, max_query_len, max_seq_len = ctx.build_block_table(
@@ -1055,7 +1060,7 @@ def test_a_ragged_window_keeps_the_block_table_a_fixed_shape():
 
 
 def _poison_pools(kv: ARDiffusionKVCache) -> None:
-    for pool in (*kv._k_pools, *kv._v_pools):
+    for pool in (*kv.blocks.key_pools, *kv.blocks.value_pools):
         pool.fill_(float("nan"))
 
 
@@ -1074,12 +1079,12 @@ def _write_prepared_chunk(
     first_slot = int(mapping[0])
     for index, block in enumerate(ctx.current_video_block_ids):
         start = first_slot if index == 0 else block * BLOCK
-        kv._k_pools[0][start : (block + 1) * BLOCK] = float("nan")
-        kv._v_pools[0][start : (block + 1) * BLOCK] = float("nan")
+        kv.blocks.key_pools[0][start : (block + 1) * BLOCK] = float("nan")
+        kv.blocks.value_pools[0][start : (block + 1) * BLOCK] = float("nan")
     k = torch.randn(ctx.seq_len, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
     v = torch.randn(ctx.seq_len, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
-    kv._k_pools[0][mapping] = k
-    kv._v_pools[0][mapping] = v
+    kv.blocks.key_pools[0][mapping] = k
+    kv.blocks.value_pools[0][mapping] = v
     return k, v
 
 
@@ -1491,8 +1496,8 @@ def test_the_shipped_resolution_geometry_matches_dense_attention():
 
     current_k = torch.randn(1, tokens_per_frame, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
     current_v = torch.randn(1, tokens_per_frame, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
-    kv._k_pools[0][ctx.current_video_slot_mapping] = current_k[0]
-    kv._v_pools[0][ctx.current_video_slot_mapping] = current_v[0]
+    kv.blocks.key_pools[0][ctx.current_video_slot_mapping] = current_k[0]
+    kv.blocks.value_pools[0][ctx.current_video_slot_mapping] = current_v[0]
 
     query = torch.randn(1, tokens_per_frame, N_HEADS, HEAD_DIM, dtype=dtype, device=device)
     block_table, query_start_loc, seq_lens, max_query_len, max_seq_len = ctx.build_block_table(

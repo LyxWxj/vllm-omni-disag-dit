@@ -25,7 +25,7 @@ def cuda_state():
     cache = make_cache(device=torch.device("cuda"), dtype=torch.bfloat16)
     free = cache.manager.block_pool.get_num_free_blocks()
     owner = make_state(cache)
-    for pool in cache._k_pools + cache._v_pools:
+    for pool in cache.blocks.key_pools + cache.blocks.value_pools:
         pool.fill_(float("nan"))
     yield owner.segmented("main")
     owner.close()
@@ -85,7 +85,10 @@ def test_cuda_graph_replays_assembled_views_with_stable_independent_storage(cuda
     staging_key, staging_value = state._staging().layers[0]
     addresses = (staging_key.data_ptr(), staging_value.data_ptr())
     assert staging_key.untyped_storage().data_ptr() != staging_value.untyped_storage().data_ptr()
-    assert state.cache._k_pools[0].untyped_storage().data_ptr() != state.cache._v_pools[0].untyped_storage().data_ptr()
+    assert (
+        state.cache.blocks.key_pools[0].untyped_storage().data_ptr()
+        != state.cache.blocks.value_pools[0].untyped_storage().data_ptr()
+    )
     media, condition = _rows(4), _rows(2)
     media_value, condition_value = -media, -condition
     stream = torch.cuda.Stream()

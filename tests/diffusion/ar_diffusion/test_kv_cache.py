@@ -633,10 +633,10 @@ def test_pool_floor_is_branch_aware():
     one = _make_kv(local_branches=1)
     two = _make_kv(local_branches=2)
 
-    storage = one._kv_storage[0]
-    flat_keys, flat_values = one._k_pools[0], one._v_pools[0]
-    assert storage.keys is one._kv_pools[0][0]
-    assert storage.values is one._kv_pools[0][1]
+    storage = one.blocks.layers[0]
+    flat_keys, flat_values = one.blocks.key_pools[0], one.blocks.value_pools[0]
+    assert storage.keys is one.key_cache(0)
+    assert storage.values is one.value_cache(0)
     assert storage.keys.untyped_storage().data_ptr() == flat_keys.untyped_storage().data_ptr()
     assert storage.values.untyped_storage().data_ptr() == flat_values.untyped_storage().data_ptr()
 

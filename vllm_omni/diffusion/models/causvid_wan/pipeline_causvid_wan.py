@@ -635,7 +635,7 @@ class CausVidWanPipeline(nn.Module):
                 cell
                 for cell in logical
                 if rank_of_block(cell[1], cell[2], schedule) == pp_rank
-                and not ctx.kv.cache.pool.has((kv_id, cell[0], cell[1], cell[2]))
+                and not ctx.kv.cache.has_version((kv_id, cell[0], cell[1], cell[2]))
             ]
             if missing_owned:
                 raise ValueError(

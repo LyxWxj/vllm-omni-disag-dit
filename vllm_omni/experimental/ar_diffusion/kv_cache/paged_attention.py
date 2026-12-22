@@ -564,9 +564,9 @@ class ARDiffusionPagedForwardContext:
             # zero-size buffers there; the op treats an empty stage buffer
             # like None (fresh allocation). Other devices keep the upstream
             # None contract.
-            k_pool = self.kv_cache._k_pools[layer_idx]
+            k_pool = self.kv_cache.blocks.key_pools[layer_idx]
             if k_pool.device.type == "npu":
-                v_pool = self.kv_cache._v_pools[layer_idx]
+                v_pool = self.kv_cache.blocks.value_pools[layer_idx]
                 return (
                     torch.empty(0, device=k_pool.device, dtype=k_pool.dtype),
                     torch.empty(0, device=v_pool.device, dtype=v_pool.dtype),
@@ -577,8 +577,8 @@ class ARDiffusionPagedForwardContext:
     def layer_inputs(self, layer_idx: int, *, sp2_fast_path: bool = False) -> ARDiffusionPagedLayerInputs:
         if not getattr(self, "_prepared", False):
             raise RuntimeError("ARDiffusionPagedForwardContext.layer_inputs() before prepare()")
-        key_pool = self.kv_cache._k_pools[layer_idx]
-        value_pool = self.kv_cache._v_pools[layer_idx]
+        key_pool = self.kv_cache.blocks.key_pools[layer_idx]
+        value_pool = self.kv_cache.blocks.value_pools[layer_idx]
         stage_key, stage_value = self.history_staging(layer_idx)
         sp2_length = None
         if (

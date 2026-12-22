@@ -155,24 +155,24 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
     assert len(transfers) == 1
     slot, xfer = transfers[0]
     key = ("A", *xfer.version)  # (req,c,s,b)
-    pool = cache.pool
+    blocks = cache.blocks
     shape = (chunk_tokens, spec.num_kv_heads, spec.head_size)
     layer = key[3] % spec.num_layers
     if rank == xfer.src:
-        source_slot = pool.alloc(key)
+        source_blocks = cache.allocate_version(key)
         for li in range(spec.num_layers):
-            pool.k_pools[li].fill_(77)
-            pool.v_pools[li].fill_(77)
-        start = source_slot * spec.max_chunk_tokens
+            blocks.key_pools[li].fill_(77)
+            blocks.value_pools[li].fill_(77)
+        start = source_blocks[0] * spec.block_size
         expected_key = torch.arange(
             chunk_tokens * spec.num_kv_heads * spec.head_size, dtype=torch.float32, device=device
         ).reshape(shape)
-        pool.k_pools[layer][start : start + chunk_tokens] = expected_key + layer
-        pool.v_pools[layer][start : start + chunk_tokens] = expected_key + layer + 0.5
+        blocks.key_pools[layer][start : start + chunk_tokens] = expected_key + layer
+        blocks.value_pools[layer][start : start + chunk_tokens] = expected_key + layer + 0.5
     else:
         for li in range(spec.num_layers):
-            pool.k_pools[li].fill_(-1)
-            pool.v_pools[li].fill_(-1)
+            blocks.key_pools[li].fill_(-1)
+            blocks.value_pools[li].fill_(-1)
 
     handles = state.exchange(slot)
     for handle in handles:
@@ -185,7 +185,7 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
         if mode == "discard":
             if rank == xfer.dst:
                 state.evict(plan.last_use(rank)[xfer.version])
-                assert not pool.has(key)
+                assert not cache.has_version(key)
                 assert key not in cache.transport._pending_recv
                 assert cache.transport.bytes_received == expected_bytes
             torch.distributed.barrier()
@@ -202,15 +202,15 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
         assert state.bytes_sent == expected_bytes
     else:
         assert cache.transport.bytes_received == expected_bytes
-        received_slot = pool.slot_of(key)
-        start = received_slot * spec.max_chunk_tokens
+        received_blocks = cache.blocks.block_ids(key)[0]
+        start = received_blocks[0] * spec.block_size
         expected_key = torch.arange(
             chunk_tokens * spec.num_kv_heads * spec.head_size, dtype=torch.float32, device=device
         ).reshape(shape)
-        torch.testing.assert_close(pool.k_pools[layer][start : start + chunk_tokens], expected_key + layer)
-        torch.testing.assert_close(pool.v_pools[layer][start : start + chunk_tokens], expected_key + layer + 0.5)
-        assert torch.all(pool.k_pools[layer][start + chunk_tokens : start + spec.max_chunk_tokens] == -1)
-        assert torch.all(pool.v_pools[layer][start + chunk_tokens : start + spec.max_chunk_tokens] == -1)
+        torch.testing.assert_close(blocks.key_pools[layer][start : start + chunk_tokens], expected_key + layer)
+        torch.testing.assert_close(blocks.value_pools[layer][start : start + chunk_tokens], expected_key + layer + 0.5)
+        assert torch.all(blocks.key_pools[layer][start + chunk_tokens : start + spec.max_chunk_tokens] == -1)
+        assert torch.all(blocks.value_pools[layer][start + chunk_tokens : start + spec.max_chunk_tokens] == -1)
     print(
         f"rank={rank} device={device_kind} chunk_tokens={chunk_tokens} "
         f"sent={state.bytes_sent} received={state.bytes_received}",
@@ -221,9 +221,9 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
         state.retain_history("A", [xfer.version])
         state.evict(plan.last_use(rank)[xfer.version])
         state.finish_request("A")
-        assert pool.has(key)
+        assert cache.has_version(key)
         state.release_history("A")
-        assert not pool.has(key)
+        assert not cache.has_version(key)
     else:
         state.end_request("A")
     pp_group.destroy()
