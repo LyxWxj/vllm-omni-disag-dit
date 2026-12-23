@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from collections import OrderedDict
 from types import SimpleNamespace
 
@@ -159,6 +161,59 @@ def _bare_noisy_runner() -> ARDiffusionModelRunner:
     runner._stepwise_chunk_started = {}
     runner._active_stepwise_request_id = None
     return runner
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_unload_releases_noisy_history_and_pool(active: bool):
+    runner = _bare_noisy_runner()
+    cache = runner.noisy_kv_cache
+    manager = runner.kv_cache_manager
+    state = NoisyKVState(cache)
+    cell = (0, 1, 0)
+    state.begin_request("world", build_cell_plan(_schedule()), chunk_tokens=4, retain={cell})
+    cache.allocate_version(("world", *cell))
+    if not active:
+        state.end_request("world")
+    runner._last_noisy_kv_state = state
+    keys = weakref.ref(cache.blocks.layers[0].keys)
+    values = weakref.ref(cache.blocks.layers[0].values)
+    del cache, state
+
+    runner.close_weight_runtime()
+    gc.collect()
+
+    assert keys() is None
+    assert values() is None
+    assert not manager.histories
+    assert not manager.active_histories
+    assert runner.kv_cache_manager is None
+    assert runner.noisy_kv_cache is None
+    assert runner._last_noisy_kv_state is None
+    runner.close_weight_runtime()
+
+
+def test_unload_preserves_noisy_pool_for_transport_wait_retry(monkeypatch):
+    runner = _bare_noisy_runner()
+    cache = runner.noisy_kv_cache
+    state = NoisyKVState(cache)
+    state.begin_request("world", build_cell_plan(_schedule()), chunk_tokens=4)
+    cache.allocate_version(("world", 0, 1, 0))
+
+    def fail_wait() -> None:
+        raise RuntimeError("pending KV transfer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache.transport, "wait_sends", fail_wait)
+        with pytest.raises(RuntimeError, match="pending KV transfer"):
+            runner.close_weight_runtime()
+
+    assert runner.noisy_kv_cache is cache
+    assert runner.kv_cache_manager is cache.cache_manager
+    assert cache.cache_manager.active_histories["world"] is state
+    assert cache.has_version(("world", 0, 1, 0))
+    runner.close_weight_runtime()
+    assert runner.noisy_kv_cache is None
+    assert runner.kv_cache_manager is None
 
 
 def test_prior_plan_sources_and_cross_rank_handoff():

@@ -73,6 +73,8 @@ registries. `finish_request(owner)` preserves policy-selected history, and
 `release_history(owner)` releases the owner's storage. A failed transport wait
 keeps its history entry and slots available for a cleanup retry. Closing the
 manager retires registered histories, sequences and slots.
+Runner unload closes the shared manager before dropping KV pool references.
+A transport-wait failure retains those references so cleanup can be retried.
 
 `DiffusionKVReservationController` packages physical tables as
 `DiffusionKVBlockReservation` entries inside a `DiffusionKVExecutionPlan`.

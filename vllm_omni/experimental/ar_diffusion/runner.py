@@ -304,6 +304,9 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             for session_id in tuple(self._sessions):
                 self._release_session(session_id, reset_model=False, reason="unload", suppress_errors=True)
         finally:
+            if self.kv_cache_manager is not None:
+                self.kv_cache_manager.close()
+                self.kv_cache_manager = None
             self._ar_diffusion_capability = None
             self._ar_diffusion_noisy_kv_capability = None
             self._ar_diffusion_kv_cache_spec = None
