@@ -613,7 +613,7 @@ def test_conditioning_cache_reuses_blocks_and_invalidates_member_order(monkeypat
     """Exercise real StageWanTransformer caching, not the WanCell test double."""
     tf = StageWanTransformer.__new__(StageWanTransformer)
     torch.nn.Module.__init__(tf)
-    calls = []
+    calls: list[tuple[torch.Tensor, torch.Tensor]] = []
 
     condition = partial(_recording_condition, calls)
 
@@ -684,8 +684,8 @@ def test_noisy_lifecycle_agrees_with_the_shared_binding_for_reset_and_close():
     """Reset/close ticks must also reach the model layer unchanged."""
     from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
 
-    for tick_kwargs in ({"reset": True}, {"close_session": True}):
-        req = _tick_request(session_id="s", chunk_index=5, **tick_kwargs)
+    for reset, close_session in ((True, False), (False, True)):
+        req = _tick_request(session_id="s", chunk_index=5, reset=reset, close_session=close_session)
         kv_id, persist, reset, close = CausVidWanPipeline._noisy_request_lifecycle(req)
         binding = kv_request_binding(req)
 

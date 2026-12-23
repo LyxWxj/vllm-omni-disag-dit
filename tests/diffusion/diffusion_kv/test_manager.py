@@ -146,7 +146,9 @@ def test_shared_block_cache_exposes_native_and_version_owner_spans():
     assert native_values.shape == native_keys.shape
     native_manager.release(request)
 
-    slot_policy = DiffusionKVSlotPolicy(capacity=2, num_layers=2, blocks_per_slot=2, block_size=BLOCK_SIZE, layer_offset=3)
+    slot_policy = DiffusionKVSlotPolicy(
+        capacity=2, num_layers=2, blocks_per_slot=2, block_size=BLOCK_SIZE, layer_offset=3
+    )
     slot_manager = _slot_manager(slot_policy)
     slot_blocks = DiffusionKVBlockCache(slot_manager)
     slot_blocks.allocate_storage(

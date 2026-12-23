@@ -685,7 +685,7 @@ def test_executor_preserves_mid_group_hidden_beside_boundary_member():
         Inflight("A", 0, _slot_plan([(0, 0, 1), None], schedule=schedule)),
         Inflight("B", 0, _slot_plan([(0, 0, 0), (0, 0, 1)], schedule=schedule)),
     ]
-    seen = []
+    seen: list[tuple[str, int]] = []
 
     run_cell_pipeline(ctx=ctx, members={"A": _MidGroupAdapter(seen), "B": _MidGroupAdapter(seen)})
     assert seen == [("A", 1), ("B", 0), ("B", 1)]
