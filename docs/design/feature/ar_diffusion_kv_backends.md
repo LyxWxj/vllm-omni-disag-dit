@@ -62,8 +62,9 @@ as `kv_cache_manager`.
 Window and segment branches allocate from the native vLLM block pool. NoisyKV
 uses layer-local fixed-capacity slots, with each slot covering contiguous block
 IDs in its `KVCacheConfig` and contiguous storage in `DiffusionKVBlockStorage`.
-`DiffusionKVBlockCache` uses the manager's shared allocation interface when it
-resolves owners, block tables and layers. Its `owner_span` and `copy_into`
+Allocation and release go directly through the manager's policy primitives.
+`DiffusionKVBlockCache` resolves the manager's block tables into tensor views.
+Its `owner_span` and `copy_into`
 operations provide zero-copy K/V views for NoisyKV transport while AR-Diffusion
 uses the same block tables and flat layer views.
 
@@ -76,13 +77,12 @@ manager retires registered histories, sequences and slots.
 Runner unload closes the shared manager before dropping KV pool references.
 A transport-wait failure retains those references so cleanup can be retried.
 
-`DiffusionKVReservationController` packages physical tables as
-`DiffusionKVBlockReservation` entries inside a `DiffusionKVExecutionPlan`.
-Explicit AR paged preparation reserves the complete `seq_len` span.
-Model-facing CFG calls can prepare both branches before dispatch, so they
-bind pages only when a rank materializes its attention view. NoisyKV
-preparation records the block table for each Cell write. These inner
-operations consume the enclosing Scheduler grant.
+Explicit AR paged preparation reserves the complete `seq_len` span and stores
+its block table in the forward context. Model-facing CFG calls can prepare
+both branches before dispatch, so they bind pages when a rank materializes
+its attention view. NoisyKV preparation allocates each Cell write through
+the shared manager and passes its block IDs to attention. These operations
+consume the enclosing `DiffusionKVBlockGrant`.
 
 `ARDiffusionKVCache` supplies model geometry, memory sizing, scratch and staging
 buffers, cross-attention storage and attention views. It delegates managed

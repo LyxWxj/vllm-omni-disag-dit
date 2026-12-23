@@ -11,11 +11,6 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.diffusion_kv.reservation import (
-    DiffusionKVBlockReservation,
-    DiffusionKVExecutionPlan,
-    DiffusionKVReservationController,
-)
 from vllm_omni.experimental.ar_diffusion.kv_cache.conditioning import ConditioningKVScope
 from vllm_omni.experimental.ar_diffusion.kv_cache.first_block import FirstBlockKVSnapshot
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
@@ -77,8 +72,6 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self._committed: dict[str, int] = dict.fromkeys(expected, 0)
         self._paged_pending: dict[str, ARDiffusionPagedForwardContext | None] = dict.fromkeys(expected)
         self._paged_tasks: dict[str, PagedKVTask] = {}
-        self._execution_generation = 0
-        self._last_execution_plan: DiffusionKVExecutionPlan | None = None
         self._closed = False
         self._segments: dict[str, ARDiffusionSegmentedKVState] = {}
         self._worldkv_memories: dict[str, WorldKV] = {}
@@ -151,36 +144,16 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             pending = self._paged_pending.get(task.kv_branch)
             if pending is not None and pending.commit_current and pending._allocated_video and not pending._committed:
                 raise RuntimeError("AR-Diffusion paged context replaced before its managed current chunk was committed")
-        self._execution_generation += 1
         # Snapshot history before reserving any new tail pages.
         views = [self._prepare_paged_context(task.kv_branch, task.seq_len, task.commit_current) for task in tasks]
-        reservations: list[DiffusionKVBlockReservation] = []
         for task, layers in zip(tasks, views, strict=True):
             if not task.commit_current or task.defer_allocation:
                 continue
-            reservation = self.kv_cache.reservations.reserve(
-                self.adapter(task.kv_branch),
-                allocation_id=f"{self.session_id}:{self._execution_generation}:{task.kv_branch}",
-                num_tokens=task.seq_len,
-                unit_tokens=self.kv_cache.spec.chunk_size,
-                units=task.seq_len // self.kv_cache.spec.chunk_size,
+            layers[0].forward_ctx.reserved_block_ids = self.kv_cache.allocate_token_slots(
+                self.adapter(task.kv_branch), task.seq_len
             )
-            if reservation is None:
-                raise RuntimeError("AR-Diffusion KV pool exhausted while reserving a forward")
-            layers[0].forward_ctx.reservation = reservation
-            reservations.append(reservation)
-        self._last_execution_plan = DiffusionKVReservationController.execution_plan(
-            f"ar:{self.session_id}:{self._execution_generation}",
-            self._execution_generation,
-            tuple(reservations),
-        )
         self._paged_tasks.update((task.kv_branch, task) for task in tasks)
         return views
-
-    @property
-    def last_execution_plan(self) -> DiffusionKVExecutionPlan | None:
-        """Most recent physical block grant prepared for this session."""
-        return self._last_execution_plan
 
     def publish(self, tasks: Sequence[PagedKVTask]) -> None:
         """Advance only the prepared branches after their successful forward."""

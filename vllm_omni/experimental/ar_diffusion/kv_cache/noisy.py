@@ -17,11 +17,6 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGrou
 from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockCache
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVSlotPolicy, VersionKey
-from vllm_omni.diffusion.diffusion_kv.reservation import (
-    DiffusionKVBlockReservation,
-    DiffusionKVExecutionPlan,
-    DiffusionKVReservationController,
-)
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import (
     PRIOR_HANDOFF_SLOT,
     Cell,
@@ -171,7 +166,7 @@ class NoisyKVTransport:
         return {
             "k": k.contiguous(),
             "v": v.contiguous(),
-            "layer": torch.tensor([self.cache.blocks.owner_layer(key)], dtype=torch.int32),
+            "layer": torch.tensor([self.cache.cache_manager.owner_layer(key)], dtype=torch.int32),
         }
 
     def _copy_into(self, key: VersionKey, payload: dict[str, torch.Tensor]) -> None:
@@ -298,7 +293,7 @@ class NoisyKVTransport:
                     staging = {
                         "k": k_buf,
                         "v": v_buf,
-                        "layer": torch.tensor([self.cache.blocks.owner_layer(key)], dtype=torch.int32),
+                        "layer": torch.tensor([self.cache.cache_manager.owner_layer(key)], dtype=torch.int32),
                     }
                 nbytes = k_buf.numel() * k_buf.element_size() + v_buf.numel() * v_buf.element_size()
                 src_global = _global_rank(pp_group, xfer.src)
@@ -460,7 +455,6 @@ class NoisyKVCache:
             dtype=dtype,
             device=self.device,
         )
-        self.reservations = DiffusionKVReservationController(self.blocks)
         self.transport = NoisyKVTransport(self)
         self._active_states = self.cache_manager.active_histories
         self.resident_peak = 0
@@ -469,7 +463,6 @@ class NoisyKVCache:
         # Pool-scoped history survives per-invocation NoisyKVState instances.
         self._session_structural_keys: dict[str, tuple[object, ...]] = {}
         self._retained_history: dict[str, set[Cell]] = {}
-        self._execution_generation = 0
 
     @property
     def versions(self) -> KeysView[VersionKey]:
@@ -479,22 +472,10 @@ class NoisyKVCache:
         return key in self.versions
 
     def allocate_version(self, key: VersionKey) -> list[int]:
-        reservation = self.reserve_version(key)
-        return list(reservation.block_ids[0])
-
-    def reserve_version(self, key: VersionKey) -> DiffusionKVBlockReservation:
-        layer = self.blocks.owner_layer(key)
-        reservation = self.reservations.reserve(
-            key,
-            allocation_id=f"noisy:{key[0]}:{key[1]}:{key[2]}:{key[3]}",
-            num_tokens=self.spec.max_chunk_tokens,
-            unit_tokens=self.spec.max_chunk_tokens,
-            units=1,
-            local_layer=layer,
-        )
-        if reservation is None:
+        if not self.cache_manager.allocate(key, self.spec.max_chunk_tokens):
+            layer = self.cache_manager.owner_layer(key)
             raise RuntimeError(f"KV slot pool exhausted on layer={layer} (capacity={self.capacity})")
-        return reservation
+        return self.cache_manager.block_ids(key)[0]
 
     def version_views(self, key: VersionKey, num_blocks: int) -> tuple[torch.Tensor, torch.Tensor]:
         return self.blocks.owner_span(key, num_blocks)
@@ -590,8 +571,6 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         self._block_table_h2d_event: Any | None = None
         self._seq_lens_dev: torch.Tensor | None = None
         self._prepare_buf_width: int = -1
-        self._execution_generation = 0
-        self._last_execution_plan: DiffusionKVExecutionPlan | None = None
 
     @property
     def resident_versions(self) -> int:
@@ -692,7 +671,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         for key in drop:
             self.cache.transport.discard(key)
         for key in drop:
-            self.cache.blocks.release(key)
+            self.cache.cache_manager.release(key)
         self._plans.pop(req, None)
         self._chunk_tokens.pop(req, None)
         self._last_use_global.pop(req, None)
@@ -799,7 +778,6 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         max_seq_len = (h + 1 + sink) * spec.max_chunk_tokens
         max_query_len = self.cache.max_batch_size * spec.max_chunk_tokens
         batch: list[list[NoisyLayerContext]] = []
-        reservations: list[DiffusionKVBlockReservation] = []
         device = pool.key_pools[0].device
         self._ensure_prepare_bufs(width, device)
         assert self._block_table_cpu is not None and self._block_table_dev is not None
@@ -816,10 +794,8 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
                 src_key = _version_key(req, src.version)
                 if not self.cache.has_version(src_key):
                     raise RuntimeError(f"I5: source {src_key} missing at prepare")
-                blocks.extend(pool.block_ids(src_key)[0][:num_chunk_blocks])
-            reservation = self.cache.reserve_version(write_key)
-            reservations.append(reservation)
-            write_blocks = list(reservation.block_ids[0])
+                blocks.extend(self.cache.cache_manager.block_ids(src_key)[0][:num_chunk_blocks])
+            write_blocks = self.cache.allocate_version(write_key)
             blocks.extend(write_blocks[:num_chunk_blocks])
             if len(blocks) > width:
                 raise RuntimeError(f"block_table width {width} too small for {len(blocks)} blocks")
@@ -836,7 +812,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             block_table = self._block_table_dev if share_bufs else self._block_table_dev.clone()
             seq_lens = self._seq_lens_dev if share_bufs else self._seq_lens_dev.clone()
             video_slots = self._cached_write_slots(write_blocks[0], chunk_tokens, device)
-            local_layer = self.cache.blocks.owner_layer(write_key)
+            local_layer = self.cache.cache_manager.owner_layer(write_key)
             batch.append(
                 [
                     NoisyLayerContext(
@@ -855,20 +831,8 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
                 ]
             )
         self._prepared_tasks.update((req, task) for req, task in tasks)
-        self.cache._execution_generation += 1
-        self._execution_generation = self.cache._execution_generation
-        self._last_execution_plan = DiffusionKVReservationController.execution_plan(
-            f"noisy:{self._execution_generation}",
-            self._execution_generation,
-            tuple(reservations),
-        )
         self.cache.resident_peak = max(self.cache.resident_peak, self.resident_versions)
         return batch
-
-    @property
-    def last_execution_plan(self) -> DiffusionKVExecutionPlan | None:
-        """Most recent physical block grants prepared for this invocation."""
-        return self._last_execution_plan
 
     def publish(self, tasks: Sequence[tuple[str, Cell]]) -> None:
         """Confirm writes for tasks prepared by this invocation."""
@@ -936,7 +900,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
                     drop.append(_version_key(req, version))
         for key in drop:
             self.cache.transport.discard(key)
-            self.cache.blocks.release(key)
+            self.cache.cache_manager.release(key)
             req, chunk, step, block = key
             self._last_use_global[req].pop((chunk, step, block))
         self.cache.resident_peak = max(self.cache.resident_peak, self.resident_versions)

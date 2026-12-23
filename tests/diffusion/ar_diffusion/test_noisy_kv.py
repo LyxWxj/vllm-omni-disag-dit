@@ -181,14 +181,14 @@ def test_expired_kv_is_released_once_per_request(monkeypatch):
     first, second = ("A", *version), ("B", *version)
     cache.allocate_version(first)
     cache.allocate_version(second)
-    release = cache.blocks.release
+    release = cache.cache_manager.release
     released = []
 
     def record_release(key):
         released.append(key)
         release(key)
 
-    monkeypatch.setattr(cache.blocks, "release", record_release)
+    monkeypatch.setattr(cache.cache_manager, "release", record_release)
 
     # The first request skips its exact expiry tick. The second is still live.
     state.evict(last_use + 1)

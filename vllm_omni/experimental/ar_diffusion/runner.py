@@ -16,7 +16,7 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
-from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVBlockGrant, DiffusionKVExecutionPlan
+from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVBlockGrant
 from vllm_omni.diffusion.distributed.member_batch import ExecutionBatch
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import cfg_step_replicas
 from vllm_omni.diffusion.models.interface import supports_step_execution
@@ -174,7 +174,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self._ar_diffusion_capability: SupportsARDiffusionPipeline | None = None
         self._ar_diffusion_noisy_kv_capability: SupportsARDiffusionNoisyKV | None = None
         self._ar_diffusion_kv_cache_spec: ARDiffusionKVCacheSpec | None = None
-        self._last_noisy_kv_state: NoisyKVState | None = None
         self._sessions: OrderedDict[str, ARDiffusionKVState] = OrderedDict()
         self._session_capacity = 0
         self._perf_e2e_times: list[float] = []
@@ -312,7 +311,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             self._ar_diffusion_kv_cache_spec = None
             self.kv_cache = None
             self.noisy_kv_cache = None
-            self._last_noisy_kv_state = None
             self._session_capacity = 0
             self._active_stepwise_request_id = None
             self._stepwise_chunk_started.clear()
@@ -347,17 +345,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         if self.device is None:
             raise RuntimeError("AR-Diffusion KV preallocation requires an initialized device")
         return current_omni_platform.get_free_memory(torch.device(self.device))
-
-    @property
-    def last_kv_execution_plan(self) -> DiffusionKVExecutionPlan | None:
-        """Most recent Worker-side block plan prepared for an AR/Noisy forward."""
-        noisy_state = getattr(self, "_last_noisy_kv_state", None)
-        if noisy_state is not None:
-            return noisy_state.last_execution_plan
-        for state in reversed(tuple(getattr(self, "_sessions", {}).values())):
-            if state.last_execution_plan is not None:
-                return state.last_execution_plan
-        return None
 
     @staticmethod
     def _segmented_all_rank_min(value: int) -> int:
@@ -750,7 +737,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         if capability is None or self.noisy_kv_cache is None:
             raise RuntimeError("Noisy KV capability missing after initialization")
         state = NoisyKVState(self.noisy_kv_cache)
-        self._last_noisy_kv_state = state
         return capability.bind_ar_diffusion_noisy_kv(state)
 
     def _scheduled_noisy_kv_lifecycles(

@@ -21,8 +21,6 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
 if TYPE_CHECKING:
     from vllm.v1.attention.backend import MultipleOf
 
-    from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVBlockReservation
-
 _LAYER_IDX_TENSORS: dict[int, torch.Tensor] = {}
 logger = init_logger(__name__)
 _SAGE_SEEN: set[int] = set()
@@ -104,7 +102,7 @@ class ARDiffusionPagedForwardContext:
     seq_len: int
     commit_current: bool
     max_video_tokens: int
-    reservation: DiffusionKVBlockReservation | None = None
+    reserved_block_ids: list[int] | None = None
     current_video_block_ids: list[int] = field(default_factory=list)
     current_video_slot_mapping: torch.Tensor | None = None
     action_scratch_block_ids: list[int] = field(default_factory=list)
@@ -225,16 +223,9 @@ class ARDiffusionPagedForwardContext:
         if self.commit_current:
             start = int(self.adapter.num_computed_tokens)
             self._current_offset = start % self.block_size
-            if self.reservation is None:
-                self.kv_cache.allocate_token_slots(self.adapter, self.seq_len)
-                table = self.kv_cache.block_table(self.adapter)
-            else:
-                if self.reservation.num_tokens != self.seq_len:
-                    raise RuntimeError(
-                        "AR-Diffusion reservation does not match the current forward: "
-                        f"reserved={self.reservation.num_tokens}, forward={self.seq_len}"
-                    )
-                table = list(self.reservation.block_ids[0])
+            table = self.reserved_block_ids
+            if table is None:
+                table = self.kv_cache.allocate_token_slots(self.adapter, self.seq_len)
             start_block = start // self.block_size
             self.current_video_block_ids = [int(b) for b in table[start_block : start_block + n_blocks]]
             positions = torch.arange(start, start + self.seq_len, dtype=torch.long)

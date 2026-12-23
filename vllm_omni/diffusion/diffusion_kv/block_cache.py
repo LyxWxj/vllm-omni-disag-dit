@@ -10,7 +10,7 @@ from collections.abc import Sequence
 import torch
 
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
-from vllm_omni.diffusion.diffusion_kv.policy import BlockOwner, BlockTable
+from vllm_omni.diffusion.diffusion_kv.policy import BlockOwner
 from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage, allocate_layer_storage
 
 
@@ -54,16 +54,6 @@ class DiffusionKVBlockCache:
         self.key_pools = [keys for keys, _ in flat]
         self.value_pools = [values for _, values in flat]
 
-    def allocate(self, owner: BlockOwner, num_tokens: int) -> bool:
-        return self.manager.allocate(owner, num_tokens)
-
-    def block_ids(self, owner: BlockOwner) -> BlockTable:
-        return self.manager.block_ids(owner)
-
-    def owner_layer(self, owner: BlockOwner) -> int:
-        """Return the local storage layer for a version owner."""
-        return self.manager.owner_layer(owner)
-
     def owner_span(
         self,
         owner: BlockOwner,
@@ -80,7 +70,7 @@ class DiffusionKVBlockCache:
         """
         if num_blocks < 0:
             raise ValueError(f"num_blocks must be non-negative, got {num_blocks}")
-        table = self.block_ids(owner)
+        table = self.manager.block_ids(owner)
         if not 0 <= group_idx < len(table):
             raise IndexError(f"block table group {group_idx} is outside [0, {len(table)})")
         blocks = table[group_idx]
@@ -88,11 +78,11 @@ class DiffusionKVBlockCache:
             raise IndexError(f"owner has {len(blocks)} blocks, requested {num_blocks}")
         if num_blocks == 0:
             if layer_idx is None:
-                layer_idx = self.owner_layer(owner)
+                layer_idx = self.manager.owner_layer(owner)
             storage = self.layer_storage(layer_idx)
             return storage.keys[:0], storage.values[:0]
         if layer_idx is None:
-            layer_idx = self.owner_layer(owner)
+            layer_idx = self.manager.owner_layer(owner)
         first = blocks[0]
         expected = list(range(first, first + num_blocks))
         if blocks[:num_blocks] != expected:
@@ -113,9 +103,6 @@ class DiffusionKVBlockCache:
         target_keys, target_values = self.owner_span(owner, keys.shape[0], layer_idx=layer_idx)
         target_keys.copy_(keys)
         target_values.copy_(values)
-
-    def release(self, owner: BlockOwner) -> None:
-        self.manager.release(owner)
 
     def layer_storage(self, layer_idx: int) -> DiffusionKVBlockStorage:
         return self.layers[layer_idx]

@@ -20,7 +20,6 @@ from vllm.v1.request import RequestStatus
 from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockCache
 from vllm_omni.diffusion.diffusion_kv.layout import build_kv_cache_tensor
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
-from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVReservationController
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec, ARDiffusionSegmentedKVSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import (
     KV_GATHER_ENV,
@@ -566,7 +565,6 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self.null_block_id = self.manager.block_pool.null_block.block_id
 
         self.blocks = DiffusionKVBlockCache(self.cache_manager)
-        self.reservations = DiffusionKVReservationController(self.blocks)
         # reuse_history_staging: one contiguous (K, V) pair per layer, sized to the padded visible window this
         # cache admits and budgeted above, owned here next to the pools it stages from. Allocated outside any
         # capture and marked static, so compiled regions treat it as a stable input rather than a new tensor.
@@ -885,7 +883,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             owner.completed_chunks,
             self.manager.block_pool.get_num_free_blocks(),
         )
-        self.blocks.release(owner)
+        self.cache_manager.release(owner)
 
     def end_request(self, adapter: ARDiffusionRequestAdapter) -> None:
         """Compatibility entry point for releasing an owner's entire history."""
@@ -912,12 +910,12 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
 
     def allocate_token_slots(self, adapter: ARDiffusionRequestAdapter, num_tokens: int) -> list[int]:
         """Allocate managed blocks for an in-flight video span without committing it."""
-        if not self.blocks.allocate(adapter, num_tokens):
+        if not self.cache_manager.allocate(adapter, num_tokens):
             raise RuntimeError("AR-Diffusion KV pool exhausted while allocating paged attention slots")
         return self.block_table(adapter)
 
     def block_table(self, adapter: ARDiffusionRequestAdapter) -> list[int]:
-        return self.blocks.block_ids(adapter)[0]
+        return self.cache_manager.block_ids(adapter)[0]
 
     def block_ids_at(self, adapter: ARDiffusionRequestAdapter, indices: Sequence[int]) -> list[int]:
         """Block ids at ``indices`` of the request's block table, without copying it.

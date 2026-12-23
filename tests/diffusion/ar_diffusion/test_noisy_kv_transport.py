@@ -202,7 +202,7 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
         assert state.bytes_sent == expected_bytes
     else:
         assert cache.transport.bytes_received == expected_bytes
-        received_blocks = cache.blocks.block_ids(key)[0]
+        received_blocks = cache.cache_manager.block_ids(key)[0]
         start = received_blocks[0] * spec.block_size
         expected_key = torch.arange(
             chunk_tokens * spec.num_kv_heads * spec.head_size, dtype=torch.float32, device=device

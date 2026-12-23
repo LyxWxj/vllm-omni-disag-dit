@@ -174,7 +174,6 @@ def test_unload_releases_noisy_history_and_pool(active: bool):
     cache.allocate_version(("world", *cell))
     if not active:
         state.end_request("world")
-    runner._last_noisy_kv_state = state
     keys = weakref.ref(cache.blocks.layers[0].keys)
     values = weakref.ref(cache.blocks.layers[0].values)
     del cache, state
@@ -188,7 +187,6 @@ def test_unload_releases_noisy_history_and_pool(active: bool):
     assert not manager.active_histories
     assert runner.kv_cache_manager is None
     assert runner.noisy_kv_cache is None
-    assert runner._last_noisy_kv_state is None
     runner.close_weight_runtime()
 
 

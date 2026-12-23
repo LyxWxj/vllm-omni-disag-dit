@@ -170,7 +170,7 @@ def test_shared_block_cache_exposes_native_and_version_owner_spans():
     )
     request = _request("native", 0)
     native_manager.register_sequence(request)
-    assert native_blocks.allocate(request, BLOCK_SIZE)
+    assert native_manager.allocate(request, BLOCK_SIZE)
     native_keys, native_values = native_blocks.owner_span(request, 1, layer_idx=0)
     assert native_keys.shape == (1, BLOCK_SIZE, 2, 8)
     assert native_values.shape == native_keys.shape
@@ -191,15 +191,15 @@ def test_shared_block_cache_exposes_native_and_version_owner_spans():
         device=torch.device("cpu"),
     )
     key = ("version", 0, 0, 3)
-    assert slot_blocks.allocate(key, 2 * BLOCK_SIZE)
-    assert slot_blocks.owner_layer(key) == 0
+    assert slot_manager.allocate(key, 2 * BLOCK_SIZE)
+    assert slot_manager.owner_layer(key) == 0
     source_keys = torch.full((1, BLOCK_SIZE, 2, 8), 3.0)
     source_values = torch.full_like(source_keys, 4.0)
     slot_blocks.copy_into(key, source_keys, source_values, layer_idx=1)
     copied_keys, copied_values = slot_blocks.owner_span(key, 1, layer_idx=1)
     torch.testing.assert_close(copied_keys, source_keys)
     torch.testing.assert_close(copied_values, source_values)
-    slot_blocks.release(key)
+    slot_manager.release(key)
     assert slot_policy.free == [[1, 0], [1, 0]]
 
 

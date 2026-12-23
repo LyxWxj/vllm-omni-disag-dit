@@ -72,25 +72,22 @@ def _paged():
     return cache, ARDiffusionKVState(cache, "session", adapters, num_layers=1)
 
 
-def test_paged_forward_plan_reserves_every_chunk_before_attention():
+def test_paged_prepare_reserves_every_chunk_before_attention(mocker):
     cache, state = _paged()
     task = PagedKVTask("positive", 8, True)
+    owner = state.adapter("positive")
+    allocate = mocker.spy(cache.cache_manager, "allocate")
 
     layers = state.prepare((task,))[0]
-    plan = state.last_execution_plan
-
-    assert plan is not None
-    assert plan.plan_id == "ar:session:1"
-    assert len(plan.reservations) == 1
-    reservation = plan.reservations[0]
-    assert reservation.allocation_id == "session:1:positive"
-    assert reservation.unit_tokens == 4
-    assert reservation.units == 2
-    assert reservation.num_tokens == 8
-    assert cache.blocks.block_ids(state.adapter("positive")) == tuple(list(group) for group in reservation.block_ids)
+    table = cache.block_table(owner)
+    assert len(table) == 2
+    assert layers[0].forward_ctx.reserved_block_ids == table
+    assert owner.num_computed_tokens == 0
+    allocate.assert_called_once_with(owner, 8)
 
     layers[0].forward_ctx.prepare(torch.device("cpu"), action_len=0, query_len=8)
-    assert layers[0].forward_ctx.current_video_block_ids == list(reservation.block_ids[0][:2])
+    allocate.assert_called_once_with(owner, 8)
+    assert layers[0].forward_ctx.current_video_block_ids == table
     state.publish((task,))
     assert state.adapter("positive").completed_chunks == 2
 
@@ -119,10 +116,9 @@ def test_real_backends_prepare_publish_finish_retained_release(kind):
         noisy_layers: list[NoisyLayerContext] = _forward(state, (task,))[0]
         slots = noisy_layers[0].video_slots
         keys = noisy_layers[0].key_pool
-        execution_plan = state.last_execution_plan
-        assert execution_plan is not None
-        assert execution_plan.reservations[0].local_layer == cache.blocks.owner_layer((owner, *cell))
-        assert execution_plan.reservations[0].block_ids[0] == tuple(cache.blocks.block_ids((owner, *cell))[0])
+        assert noisy_layers[0].layer_idx == cache.cache_manager.owner_layer((owner, *cell))
+        write_blocks = cache.cache_manager.block_ids((owner, *cell))[0]
+        assert slots[0] == write_blocks[0] * cache.spec.block_size
         state.retain_history(owner, [cell])
         lifecycle = state
         history = (owner, *cell)
