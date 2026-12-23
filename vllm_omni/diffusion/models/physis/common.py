@@ -17,6 +17,7 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     build_cell_plan,
 )
 from vllm_omni.diffusion.models.causvid_wan.wan_cell import WanCell
+from vllm_omni.experimental.ar_diffusion.request_binding import KVRequestBinding
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 
@@ -112,17 +113,42 @@ def validate_physis_request(
         raise ValueError("Physis uses its trained four-step timestep and sigma schedule")
 
 
+def physis_kv_schedule(self, req):
+    """Physis enqueues an ephemeral request and handles the sink outside the plan."""
+    binding = KVRequestBinding(str(req.request_id), False, False, False, 0)
+    chunks = int((req.sampling_params.extra_args or {}).get("num_chunks", self.default_chunks))
+    return binding, _physis_schedule(
+        chunks=chunks,
+        step_replicas=self.step_replicas,
+        layer_groups=self.layer_groups,
+        blocks=self.transformer.num_layers,
+        blocks_per_rank=self.transformer.local_num_layers,
+    )
+
+
+def _physis_schedule(
+    *, chunks: int, step_replicas: int, layer_groups: int, blocks: int, blocks_per_rank: int
+) -> CellSchedule:
+    return CellSchedule(
+        chunks=chunks - 1,
+        num_denoise_steps=4,
+        step_replicas=step_replicas,
+        layer_groups=layer_groups,
+        ordering=Ordering.SAME_STEP,
+        kv_history_chunks=18,
+        blocks=blocks,
+        blocks_per_rank=blocks_per_rank,
+    )
+
+
 def build_physis_cell_plan(
     *, chunks: int, step_replicas: int, layer_groups: int, blocks: int, blocks_per_rank: int
 ) -> CellPlan:
     return build_cell_plan(
-        CellSchedule(
-            chunks=chunks - 1,
-            num_denoise_steps=4,
+        _physis_schedule(
+            chunks=chunks,
             step_replicas=step_replicas,
             layer_groups=layer_groups,
-            ordering=Ordering.SAME_STEP,
-            kv_history_chunks=18,
             blocks=blocks,
             blocks_per_rank=blocks_per_rank,
         )

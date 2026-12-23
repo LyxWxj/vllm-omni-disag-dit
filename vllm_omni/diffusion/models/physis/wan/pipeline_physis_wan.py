@@ -20,6 +20,7 @@ from vllm_omni.diffusion.models.causvid_wan.transformer import StageWanTransform
 from vllm_omni.diffusion.models.physis.common import (
     PhysisCell,
     build_physis_cell_plan,
+    physis_kv_schedule,
     prepare_video_output,
     validate_physis_parallel_config,
     validate_physis_request,
@@ -213,6 +214,8 @@ class PhysisWanPipeline(CausVidWanPipeline):
         if pp is not None and pp.world_size > 1:
             pp.broadcast(encoded, src=0)
         return encoded
+
+    ar_diffusion_kv_schedule = physis_kv_schedule
 
     def _plan_for(self, req):
         extra = dict(req.sampling_params.extra_args or {})

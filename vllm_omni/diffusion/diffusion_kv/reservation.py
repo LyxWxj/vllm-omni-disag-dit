@@ -5,10 +5,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from vllm_omni.diffusion.diffusion_kv.policy import BlockOwner
+from vllm_omni.diffusion.diffusion_kv.policy import BlockOwner, VersionKey
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockCache
@@ -27,8 +27,23 @@ class DiffusionKVBlockReservation:
 
 
 @dataclass(frozen=True)
+class DiffusionKVBlockGrant:
+    """One rank's writable pages for a serialized scheduler wave.
+
+    Window and segment writers consume ordered page IDs. A version writer
+    receives the first block of each contiguous layer-local slot.
+    """
+
+    rank: int
+    generation: int
+    request_ids: tuple[str, ...]
+    block_ids: tuple[int, ...] = ()
+    version_starts: dict[VersionKey, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class DiffusionKVExecutionPlan:
-    """Block grants for one Worker forward or a Scheduler-issued execution."""
+    """Physical tables used by one inner model forward."""
 
     plan_id: str
     generation: int

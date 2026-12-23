@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
     from vllm_omni.diffusion.attention.schedule import AttentionSchedule, AttentionSigmaSchedule
     from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVRequest
+    from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVBlockGrant
     from vllm_omni.diffusion.interaction.types import InteractionBoundaryContext
 
 
@@ -312,6 +313,7 @@ class DiffusionSchedulerOutput:
     # A single host-selected boundary decision is delivered to every Worker.
     step_resumes: dict[str, Literal["interaction", "timeout"]] = field(default_factory=dict)
     interaction_boundaries: dict[str, InteractionBoundaryContext] = field(default_factory=dict)
+    kv_block_grants: tuple[DiffusionKVBlockGrant, ...] = ()
 
     @property
     def has_sync_kv_loads(self) -> bool:

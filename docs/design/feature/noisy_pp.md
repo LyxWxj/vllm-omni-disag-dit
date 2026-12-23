@@ -30,9 +30,10 @@
 
 ## Overview
 
-Noisy PP is the Cell path on Omni's existing **layer PP**. Scheduler and
-worker exchange a single request; the cell pipeline runs to completion inside
-that request (`forward` → `admit_cell_request` → `run_cell_pipeline` →
+Noisy PP is the Cell path on Omni's existing **layer PP**. The Scheduler
+reserves per-rank version slots for a request or request batch before
+dispatch. The Cell pipeline runs to completion inside
+that invocation (`forward` → `admit_cell_request` → `run_cell_pipeline` →
 `emit_cell_output`).
 
 ### Symbols
@@ -200,9 +201,10 @@ single-owner VAE. Abort cancels any active `AsyncStreamDecodeJob`.
 
 ### KV lifecycle boundary
 
-The [AR-Diffusion backend contract](ar_diffusion_kv_backends.md) describes the
+The [AR-Diffusion backend contract](ar_diffusion_kv_backends.md#scheduler-block-grants) describes the
 shared preparation/publication, request/history lifetime, and compute-member
-boundaries used by the legacy and Noisy paths. Storage remains backend-specific.
+boundaries used by the legacy and Noisy paths. Each granted version maps
+to a contiguous range in its layer's shared block storage.
 
 `KVCacheLifecycle[OwnerT]` separates `finish_request(owner)` from
 `release_history(owner)`. Owners are backend-local: a legacy session/branch

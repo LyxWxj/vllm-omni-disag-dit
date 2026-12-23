@@ -18,12 +18,21 @@ from vllm_omni.diffusion.sched.interface import CachedRequestData
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.request import OmniDiffusionRequest
-    from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
+    from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput, NewRequestData
     from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
 
 class DiffusionExecutor(ABC):
     """Abstract base class for Diffusion executors."""
+
+    @staticmethod
+    def _request_kv_args(output: DiffusionSchedulerOutput, new_req: NewRequestData | None = None) -> tuple:
+        """DP envelopes carry their own request metadata and share the wave grants."""
+        grants = getattr(output, "kv_block_grants", ())
+        metadata = new_req.diffusion_kv_metadata if new_req is not None else None
+        if grants:
+            return (metadata, grants)
+        return () if metadata is None else (metadata,)
 
     uses_multiproc: bool = False
 

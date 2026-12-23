@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import torch
 import torch.distributed as dist
@@ -49,6 +49,7 @@ from vllm_omni.diffusion.data import (
     OmniDiffusionConfig,
     OmniSleepTask,
     OmniWakeTask,
+    uses_rank_local_dp_concurrency,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.kv_connector import (
@@ -127,8 +128,10 @@ if TYPE_CHECKING:
     from vllm.config.logging import LogLevel
     from vllm.distributed.weight_transfer.base import WeightTransferEngine
 
+    from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVBlockGrant
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
     from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerWorkerRegistry
+    from vllm_omni.experimental.ar_diffusion.kv_cache.grants import KVExecutionRequest, KVExecutionResult
 
 logger = init_logger(__name__)
 
@@ -143,6 +146,16 @@ _ASYNC_OUTPUT_DRAIN_TIMEOUT_S = 10.0
 # still reads model output tensors, so it must finish before these run.
 _MEMORY_RELEASING_METHODS = frozenset({"sleep", "handle_sleep_task"})
 _REQUEST_CHUNK_EXECUTE_METHODS = frozenset({"execute_model", "execute_model_batch"})
+
+
+@runtime_checkable
+class _KVGrantRunner(Protocol):
+    def kv_execution_request(self, output: DiffusionSchedulerOutput) -> KVExecutionRequest: ...
+    def kv_execution_result(self, rank: int, generation: int) -> KVExecutionResult: ...
+    def bind_kv_grant(
+        self, grant: DiffusionKVBlockGrant, rank: int, request_ids: tuple[str, ...]
+    ) -> AbstractContextManager[None]: ...
+    def close_session(self, session_id: str) -> None: ...
 
 
 @dataclass
@@ -957,6 +970,60 @@ class DiffusionWorker:
             raise RuntimeError("Model runner must be initialized before Helios VAE warmup")
         self.model_runner.run_helios_vae_warmup()
 
+    def _kv_grant_runner(self) -> _KVGrantRunner:
+        runner = self.model_runner
+        if not isinstance(runner, _KVGrantRunner):
+            raise RuntimeError("Model runner does not support Scheduler KV grants")
+        return runner
+
+    def get_kv_execution_requests(self, output: DiffusionSchedulerOutput) -> list[KVExecutionRequest]:
+        def demand():
+            new_reqs = output.scheduled_new_reqs
+            if len(new_reqs) > 1 and uses_rank_local_dp_concurrency(self.od_config):
+                from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
+
+                output.scheduled_new_reqs = [new_reqs[get_data_parallel_rank() % len(new_reqs)]]
+            return self._kv_grant_runner().kv_execution_request(output)
+
+        requests = _run_and_gather_rank_values("AR KV demand", demand)
+        self._requires_kv_grant = True
+        return requests
+
+    def get_kv_execution_results(self, generation: int, owners: tuple[tuple[str, ...], ...]) -> list[KVExecutionResult]:
+        reports = _run_and_gather_rank_values(
+            "AR KV completion", lambda: self._kv_grant_runner().kv_execution_result(self.rank, generation)
+        )
+        if len({report.successful for report in reports}) == 1:
+            return reports
+
+        def discard_partial():
+            runner = self._kv_grant_runner()
+            for owner in owners[self.rank]:
+                runner.close_session(owner)
+            return runner.kv_execution_result(self.rank, generation)
+
+        # A partial rank commit cannot become the history for a later forward.
+        return _run_and_gather_rank_values("AR KV rollback", discard_partial)
+
+    def _bind_scheduled_kv(
+        self,
+        request: OmniDiffusionRequest | list[NewRequestData] | DiffusionSchedulerOutput,
+        grants: tuple[DiffusionKVBlockGrant, ...] = (),
+    ) -> AbstractContextManager:
+        if isinstance(request, DiffusionSchedulerOutput):
+            grants = request.kv_block_grants
+        if not grants:
+            if getattr(self, "_requires_kv_grant", False):
+                raise RuntimeError("Missing Scheduler KV grant for this execution")
+            return nullcontext()
+        if isinstance(request, DiffusionSchedulerOutput):
+            request_ids = tuple(request.scheduled_request_ids)
+        elif isinstance(request, list):
+            request_ids = tuple(item.request_id for item in request)
+        else:
+            request_ids = (request.request_id,)
+        return self._kv_grant_runner().bind_kv_grant(grants[self.rank], self.rank, request_ids)
+
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         """Return native rank-local specs for every diffusion Worker."""
 
@@ -1449,6 +1516,7 @@ class DiffusionWorker:
         od_config: OmniDiffusionConfig,
         kv_prefetch_job: KVPrefetchJob | None = None,
         diffusion_kv_metadata: DiffusionKVMetadata | None = None,
+        kv_block_grants: tuple[DiffusionKVBlockGrant, ...] = (),
     ) -> DiffusionOutput | dict[str, int | DiffusionOutput]:
         """Execute a forward pass by delegating to the model runner.
 
@@ -1490,7 +1558,7 @@ class DiffusionWorker:
                 logger.warning("LoRA activation skipped: %s", exc)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
-        with ctx, self._flashinfer_autotune_context([request]):
+        with ctx, self._flashinfer_autotune_context([request]), self._bind_scheduled_kv(req, kv_block_grants):
             kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
             if diffusion_kv_metadata is not None:
                 kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
@@ -1525,7 +1593,7 @@ class DiffusionWorker:
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
         batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
-        with ctx, self._flashinfer_autotune_context(batch_requests):
+        with ctx, self._flashinfer_autotune_context(batch_requests), self._bind_scheduled_kv(scheduler_output):
             output = self.model_runner.execute_model_batch(scheduler_output, od_config)
         if profiler:
             profiler.step()
@@ -1545,7 +1613,7 @@ class DiffusionWorker:
                 request_ids=list(scheduler_output.scheduled_request_ids),
                 new_request_ids=[new_req.req.request_id for new_req in new_reqs],
             )
-            with ctx, tune_ctx:
+            with ctx, tune_ctx, self._bind_scheduled_kv(scheduler_output):
                 output = self.model_runner.execute_stepwise(scheduler_output)
         except Exception:
             # The engine terminates every scheduled request when execution raises.
@@ -2956,6 +3024,7 @@ class WorkerWrapperBase:
         od_config: OmniDiffusionConfig,
         kv_prefetch_job: KVPrefetchJob | None = None,
         diffusion_kv_metadata: DiffusionKVMetadata | None = None,
+        kv_block_grants: tuple[DiffusionKVBlockGrant, ...] = (),
     ) -> DiffusionOutput | dict[str, int | DiffusionOutput]:
         """
         Execute a forward pass.
@@ -2971,6 +3040,8 @@ class WorkerWrapperBase:
         kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
         if diffusion_kv_metadata is not None:
             kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
+        if kv_block_grants:
+            kwargs["kv_block_grants"] = kv_block_grants
         return self.worker.execute_model(req, od_config, **kwargs)
 
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:

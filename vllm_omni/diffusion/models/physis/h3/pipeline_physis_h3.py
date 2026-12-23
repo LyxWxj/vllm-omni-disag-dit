@@ -24,6 +24,7 @@ from vllm_omni.diffusion.models.causvid_wan.pipeline_causvid_wan import CausVidW
 from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
 from vllm_omni.diffusion.models.physis.common import (
     build_physis_cell_plan,
+    physis_kv_schedule,
     prepare_video_output,
     validate_physis_parallel_config,
     validate_physis_request,
@@ -166,6 +167,8 @@ class PhysisH3Pipeline(CausVidWanPipeline):
                 encoded = torch.empty((1, int(length.item()), 5120), device=device, dtype=dtype)
             pp.broadcast(encoded, src=0)
         return encoded
+
+    ar_diffusion_kv_schedule = physis_kv_schedule
 
     def _plan_for(self, req):
         extra = dict(req.sampling_params.extra_args or {})

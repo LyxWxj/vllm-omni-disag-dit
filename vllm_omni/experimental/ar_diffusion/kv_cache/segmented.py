@@ -82,6 +82,9 @@ class ARDiffusionSegmentedKVState:
     def history_tokens(self) -> int:
         return sum(handle.num_tokens for handle in self._retained)
 
+    def resident_block_ids(self) -> list[int]:
+        return [page for item in self._allocations.values() for page in self.cache.window_block_ids(item.adapter)]
+
     @property
     def handles(self) -> tuple[SegmentHandle, ...]:
         return self._retained

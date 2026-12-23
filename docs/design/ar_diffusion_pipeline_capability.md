@@ -52,12 +52,20 @@ successful forward. The runner also exposes `reset_session()` and
 
 ## Current execution limits
 
-The experimental runner supports `max_num_seqs=1`. Request-batch execution is
-still rejected. Step execution is allowed only when the loaded pipeline
+The frame-window and segmented paths support `max_num_seqs=1`. NoisyKV also
+supports request batches with distinct owners. Step execution is allowed only when the loaded pipeline
 implements `SupportsStepExecution`; other AR-Diffusion pipelines still fail at
 load if `step_execution=True`. Capable pipelines bind KV around each
 `execute_stepwise` invocation instead of inheriting the generic runner entry
 point unwrapped.
+
+The Scheduler uses `frames_per_block`, `tokens_per_frame` and the local branch
+count to reserve pages before dispatch. `prefill_frames` accounts for an
+initial write such as ABot's source frame. `multi_block_rollout` lets a
+request turn the window repeatedly within a single grant. Segmented
+pipelines declare retained and pending bounds. NoisyKV pipelines provide
+`ar_diffusion_kv_schedule()` to describe the Cell schedule before admission.
+See the [Scheduler grant protocol](feature/ar_diffusion_kv_backends.md#scheduler-block-grants).
 
 The implementation may retain multiple sessions per model instance. It selects
 the largest feasible capacity up to the pipeline's `session_capacity`, based on

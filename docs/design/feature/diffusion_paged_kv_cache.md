@@ -110,11 +110,11 @@ flowchart LR
 a policy-created primitive bound to its native `KVCacheManager`. Its MoT
 instance runs in the Scheduler, groups and atomically allocates the internal
 sequences for one request, then publishes `DiffusionKVMetadata` over the
-Worker-owned physical pool. AR-Diffusion uses worker-local instances of the
-same manager for native window and segment sequences and policy-managed NoisyKV
-version slots. The
-[AR KV backend contract](ar_diffusion_kv_backends.md#shared-cache-manager)
-describes those allocation and lifecycle policies.
+Worker-owned physical pool. AR-Diffusion uses the same manager to reserve
+rank-local pages and version slots in the Scheduler. Worker-local instances
+bind the granted IDs to window, segment and NoisyKV attention views. The
+[AR KV backend contract](ar_diffusion_kv_backends.md#scheduler-block-grants)
+describes the request and completion messages.
 
 ### Request lifecycle
 

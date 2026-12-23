@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from functools import partial
@@ -16,7 +16,7 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
-from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVExecutionPlan
+from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVBlockGrant, DiffusionKVExecutionPlan
 from vllm_omni.diffusion.distributed.member_batch import ExecutionBatch
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import cfg_step_replicas
 from vllm_omni.diffusion.models.interface import supports_step_execution
@@ -33,8 +33,17 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     SupportsARDiffusionPipeline,
     SupportsARDiffusionRequestAdmission,
     SupportsARDiffusionWarmup,
+    SupportsNoisyKVSchedule,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
+from vllm_omni.experimental.ar_diffusion.kv_cache.grants import (
+    CellDemand,
+    KVExecutionRequest,
+    KVExecutionResult,
+    KVGrantScheduler,
+    KVResidency,
+    WindowDemand,
+)
 from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVCache, NoisyKVState
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
@@ -154,6 +163,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
 
     _WARMUP_SID = "__ardiffusion_warmup__"
     _chunk_step_grouping = True
+    kv_grant_scheduler_cls = KVGrantScheduler
 
     def __init__(self, vllm_config: VllmConfig, od_config: OmniDiffusionConfig, device: torch.device) -> None:
         super().__init__(vllm_config, od_config, device)
@@ -173,6 +183,108 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         # modes instead of one entry per denoise step.
         self._stepwise_chunk_started: dict[str, float] = {}
         self._active_stepwise_request_id: str | None = None
+        self._grant_generation = 0
+        self._grant_successful = False
+
+    def _kv_residency(self) -> KVResidency:
+        if self.noisy_kv_cache is not None:
+            policy = self.noisy_kv_cache.slot_policy
+            return KVResidency(versions={k: slot * policy.blocks_per_slot for k, slot in policy.keys.items()})
+        pages = frozenset(block for state in self._sessions.values() for block in state.resident_block_ids())
+        return KVResidency(pages=pages)
+
+    def kv_execution_request(self, output: DiffusionSchedulerOutput) -> KVExecutionRequest:
+        """Describe the next wave without opening, evicting or resetting a session."""
+        assert self.kv_cache_manager is not None
+        config = self.kv_cache_manager.native_manager.kv_cache_config
+        resident = self._kv_residency()
+        if self.noisy_kv_cache is not None:
+            from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_executor import (
+                resolve_pp_rank_and_group,
+            )
+
+            noisy = self.noisy_kv_cache
+            if not isinstance(self.pipeline, SupportsNoisyKVSchedule):
+                raise TypeError("Scheduler-managed Noisy KV requires ar_diffusion_kv_schedule()")
+            schedules = tuple(self.pipeline.ar_diffusion_kv_schedule(item.req) for item in output.scheduled_new_reqs)
+            owners = tuple(binding.owner for binding, _ in schedules)
+            if len(set(owners)) != len(owners):
+                raise ValueError("Noisy KV batch schedules multiple requests for the same session")
+            demand = CellDemand(
+                resolve_pp_rank_and_group()[0],
+                noisy.slot_policy.layer_offset,
+                noisy.spec.num_layers,
+                noisy.spec.max_chunk_tokens,
+                schedules,
+                noisy.transport.uses_comm_stream,
+                noisy.max_batch_size,
+            )
+            return KVExecutionRequest(config, resident, demand, owners)
+
+        cache = self.kv_cache
+        spec = self._ar_diffusion_kv_cache_spec
+        assert cache is not None and spec is not None
+        frames = cache.frames_per_block
+        session_id = output.scheduled_request_ids[0]
+        if output.scheduled_new_reqs:
+            frames += spec.prefill_frames
+            req = output.scheduled_new_reqs[0].req
+            if not self.od_config.step_execution or not req.use_step_execution:
+                try:
+                    session_id, _, _ = self._request_session(req)
+                except ARDiffusionRequestRejectedError:
+                    # Preserve the runner's typed client error without touching the old session.
+                    return KVExecutionRequest(config, resident, WindowDemand(cache.spec.chunk_size, 0, 0, ()))
+        owners = (session_id,)
+        recyclable: tuple[int, ...] = ()
+        if spec.multi_block_rollout or spec.segmented is not None:
+            if session_id not in self._sessions and len(self._sessions) >= self._session_capacity:
+                session_id = next(iter(self._sessions))
+            session = self._sessions.get(session_id)
+            if session is not None:
+                recyclable = tuple(session.resident_block_ids())
+        window = WindowDemand(
+            cache.spec.chunk_size,
+            frames,
+            cache.num_local_kv_branches,
+            recyclable,
+            spec.segmented,
+            sink_frames=cache.spec.sink_chunks,
+            window_frames=cache.spec.window_chunks if spec.multi_block_rollout else 0,
+        )
+        return KVExecutionRequest(config, resident, window, owners)
+
+    @contextmanager
+    def bind_kv_grant(self, grant: DiffusionKVBlockGrant, rank: int, request_ids: tuple[str, ...]) -> Iterator[None]:
+        if grant.rank != rank or grant.request_ids != request_ids or grant.generation <= self._grant_generation:
+            raise RuntimeError("Stale or mismatched Scheduler KV grant")
+        self._grant_generation = grant.generation
+        self._grant_successful = False
+        with ExitStack() as stack:
+            if self.noisy_kv_cache is not None:
+                policy = self.noisy_kv_cache.slot_policy
+                policy.granted_starts = grant.version_starts
+                stack.callback(setattr, policy, "granted_starts", None)
+            else:
+                assert self.kv_cache is not None
+                native = self.kv_cache.manager
+                window = native.coordinator.single_type_managers[0]
+                pages = native.block_pool.blocks
+                if len(set(grant.block_ids)) != len(grant.block_ids) or any(
+                    i < 0 or i >= len(pages) or pages[i].is_null for i in grant.block_ids
+                ):
+                    raise ValueError("Invalid Scheduler KV page IDs")
+                window.granted_blocks = deque(pages[i] for i in grant.block_ids)
+                stack.callback(setattr, window, "granted_blocks", None)
+            yield
+            self._grant_successful = True
+
+    def kv_execution_result(self, rank: int, generation: int) -> KVExecutionResult:
+        if generation > self._grant_generation:
+            # Dispatch failed before this rank entered the forward scope.
+            self._grant_generation = generation
+            self._grant_successful = False
+        return KVExecutionResult(rank, self._grant_generation, self._kv_residency(), self._grant_successful)
 
     @staticmethod
     def _require_capability(pipeline: object) -> SupportsARDiffusionPipeline:

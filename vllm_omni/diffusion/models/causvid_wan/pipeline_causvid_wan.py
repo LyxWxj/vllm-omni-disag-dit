@@ -420,6 +420,17 @@ class CausVidWanPipeline(nn.Module):
         chunk_base: int = 0,
         same_step_session: bool = False,
     ):
+        schedule, extra, denoise = self._schedule_for(req, chunk_base, same_step_session)
+        if req.sampling_params is not None:
+            req.sampling_params.extra_args = extra
+        return build_cell_plan(schedule, prior_history=expected_prior_cells(schedule)), extra, denoise
+
+    def ar_diffusion_kv_schedule(self, req: OmniDiffusionRequest):
+        binding = kv_request_binding(req)
+        schedule, _, _ = self._schedule_for(req, binding.chunk_base, binding.persist)
+        return binding, schedule
+
+    def _schedule_for(self, req: OmniDiffusionRequest, chunk_base: int, same_step_session: bool):
         sp = req.sampling_params
         extra = dict(sp.extra_args or {}) if sp is not None else {}
         if "shift" not in extra:
@@ -495,8 +506,6 @@ class CausVidWanPipeline(nn.Module):
                 "its finish rank (no sync mid-request decode fallback). Disable "
                 "streaming_output and async_chunk_decode for this topology."
             )
-        if sp is not None:
-            sp.extra_args = extra
         num_blocks = int(getattr(self.transformer, "num_layers", 0) or 0)
         local_blocks = int(getattr(self.transformer, "local_num_layers", 0) or 0)
         schedule = CellSchedule(
@@ -511,9 +520,7 @@ class CausVidWanPipeline(nn.Module):
             chunk_base=chunk_base,
             same_step_session=same_step_session,
         )
-        # Logical prior (not local residency) drives plan sources + cross-rank handoffs.
-        prior = expected_prior_cells(schedule)
-        return build_cell_plan(schedule, prior_history=prior), extra, denoise
+        return schedule, extra, denoise
 
     def _decode_latents(self, latents: torch.Tensor) -> torch.Tensor:
         assert self.vae is not None

@@ -34,6 +34,7 @@ class PagedKVTask:
     kv_branch: str
     seq_len: int
     commit_current: bool
+    defer_allocation: bool = False
 
 
 if TYPE_CHECKING:
@@ -106,6 +107,12 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             self._segments[kv_branch] = ARDiffusionSegmentedKVState(self.kv_cache, adapter.request_id, kv_branch)
         return self._segments[kv_branch]
 
+    def resident_block_ids(self) -> list[int]:
+        pages = [page for adapter in self.adapters.values() for page in self.kv_cache.window_block_ids(adapter)]
+        for segments in self._segments.values():
+            pages.extend(segments.resident_block_ids())
+        return pages
+
     @property
     def kv_branch_names(self) -> tuple[str, ...]:
         return tuple(self.adapters)
@@ -145,9 +152,11 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             if pending is not None and pending.commit_current and pending._allocated_video and not pending._committed:
                 raise RuntimeError("AR-Diffusion paged context replaced before its managed current chunk was committed")
         self._execution_generation += 1
-        reservations: dict[str, DiffusionKVBlockReservation] = {}
-        for task in tasks:
-            if not task.commit_current:
+        # Snapshot history before reserving any new tail pages.
+        views = [self._prepare_paged_context(task.kv_branch, task.seq_len, task.commit_current) for task in tasks]
+        reservations: list[DiffusionKVBlockReservation] = []
+        for task, layers in zip(tasks, views, strict=True):
+            if not task.commit_current or task.defer_allocation:
                 continue
             reservation = self.kv_cache.reservations.reserve(
                 self.adapter(task.kv_branch),
@@ -158,21 +167,13 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             )
             if reservation is None:
                 raise RuntimeError("AR-Diffusion KV pool exhausted while reserving a forward")
-            reservations[task.kv_branch] = reservation
+            layers[0].forward_ctx.reservation = reservation
+            reservations.append(reservation)
         self._last_execution_plan = DiffusionKVReservationController.execution_plan(
             f"ar:{self.session_id}:{self._execution_generation}",
             self._execution_generation,
-            tuple(reservations.values()),
+            tuple(reservations),
         )
-        views = [
-            self._prepare_paged_context(
-                task.kv_branch,
-                task.seq_len,
-                task.commit_current,
-                reservation=reservations.get(task.kv_branch),
-            )
-            for task in tasks
-        ]
         self._paged_tasks.update((task.kv_branch, task) for task in tasks)
         return views
 
@@ -199,15 +200,15 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         seq_len: int,
         commit_current: bool,
     ) -> list[ARDiffusionPagedLayerContext]:
-        return self.prepare((PagedKVTask(kv_branch, seq_len, commit_current),))[0]
+        # CFG prepares both branches before rank dispatch. Bind pages from
+        # the wave grant only when this rank actually runs the branch.
+        return self.prepare((PagedKVTask(kv_branch, seq_len, commit_current, defer_allocation=True),))[0]
 
     def _prepare_paged_context(
         self,
         kv_branch: str,
         seq_len: int,
         commit_current: bool,
-        *,
-        reservation: DiffusionKVBlockReservation | None = None,
     ) -> list[ARDiffusionPagedLayerContext]:
         """Return per-layer paged attention contexts for one KV branch forward.
 
@@ -237,7 +238,6 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             max_video_tokens=int(
                 self.kv_cache.spec.sliding_window + self.kv_cache.spec.sink_chunks * self.kv_cache.spec.chunk_size
             ),
-            reservation=reservation,
         )
         self._paged_pending[kv_branch] = forward_ctx
         _log.debug(

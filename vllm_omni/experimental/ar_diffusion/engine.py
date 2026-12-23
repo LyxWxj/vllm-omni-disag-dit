@@ -4,11 +4,7 @@
 
 from __future__ import annotations
 
-from vllm.logger import init_logger
-
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
-
-logger = init_logger(__name__)
 
 #: Import path of the runner the AR-Diffusion engine routes its workers to.
 AR_DIFFUSION_MODEL_RUNNER_CLS = "vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner"
@@ -27,12 +23,8 @@ class ARDiffusionEngine(DiffusionEngine):
     (resolved by :meth:`DiffusionEngine.make_engine`), so models that do not opt
     in keep using the base ``DiffusionEngine`` unchanged.
 
-    Architecture note: in the multiproc setup the KV cache lives in the worker /
-    runner process (GPU side), co-located with the model and KV tensors — so the
-    :class:`~vllm_omni.diffusion.diffusion_kv.manager.DiffusionKVCacheManager`
-    owns sequence allocation and session history. AR storage adapters supply
-    geometry and model-facing attention views to that manager. The runner binds
-    those views around each capable pipeline invocation.
+    The Scheduler reserves rank-local block IDs before dispatch. Workers keep
+    device tensors, session state and the model-facing attention views.
     """
 
     #: Workers of this engine build the AR-Diffusion runner (unless the config

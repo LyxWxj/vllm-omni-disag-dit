@@ -1,8 +1,8 @@
 # AR-Diffusion KV backends and compute members
 
-The AR runner uses the existing Request and Stepwise entry points. Noisy PP
-remains inside the Pipeline's Request forward; no cell-level Engine mode,
-wave protocol, or implicit paged-to-versioned conversion is introduced.
+The AR runner uses the existing Request and Stepwise entry points. The
+Scheduler grants blocks for one invocation. Noisy PP executes its Cell plan
+inside the Pipeline's Request forward.
 
 ## Backend boundary
 
@@ -75,12 +75,11 @@ manager retires registered histories, sequences and slots.
 
 `DiffusionKVReservationController` packages physical tables as
 `DiffusionKVBlockReservation` entries inside a `DiffusionKVExecutionPlan`.
-AR paged preparation reserves the complete `seq_len` span, so one plan entry
-records the fixed chunk size, chunk count, and exact table consumed by the
-attention context. NoisyKV preparation records the block table for each Cell
-write. The Runner exposes the latest Worker-side plan for inspection. Plan
-creation and allocation are still Worker-owned. Scheduler generation of these
-plans and delivery through the Scheduler-to-Worker envelope remain future work.
+Explicit AR paged preparation reserves the complete `seq_len` span.
+Model-facing CFG calls can prepare both branches before dispatch, so they
+bind pages only when a rank materializes its attention view. NoisyKV
+preparation records the block table for each Cell write. These inner
+operations consume the enclosing Scheduler grant.
 
 `ARDiffusionKVCache` supplies model geometry, memory sizing, scratch and staging
 buffers, cross-attention storage and attention views. It delegates managed
@@ -90,9 +89,45 @@ belong to their execution backends. The common lifecycle protocols live in
 `diffusion/diffusion_kv/lifecycle.py`, with the experimental import path retained
 for existing consumers.
 
-The MoT manager runs in the Scheduler process and the AR manager runs in the
-Worker process. Each instance manages the pool for its execution path. Native
-MoT workers retain their existing metadata and tensor-installation boundary.
+## Scheduler block grants
+
+The engine installs the AR runner's `KVGrantScheduler` on the Scheduler for
+both explicit runner selection and the AR engine default. Each rank has a
+Scheduler-side `DiffusionKVCacheManager` for ownership and a Worker-side
+manager for the corresponding device pool and local attention tables.
+One execution can contain many denoising forwards or Cell ticks.
+
+1. A demand RPC sends request IDs, step mode, schedule arguments and tick
+   metadata. Each rank reports its pool configuration, resident IDs and the
+   model's write geometry or Cell schedules. This also accounts for session
+   close, reset and undo since the previous execution.
+2. The Scheduler reserves capacity on all ranks before dispatch. A failed
+   reservation restores every rank's prior ownership. The executor carries
+   one `DiffusionKVBlockGrant` per rank in `DiffusionSchedulerOutput` or
+   alongside the single-request RPC.
+3. Each Worker checks rank, request IDs and generation. Window and segment
+   writers consume ordered page IDs. A page may be reused within the
+   invocation only after its reference count reaches zero. NoisyKV writers
+   and transfer receivers bind the exact layer-local slot for each version.
+   Missing or exhausted grants fail the execution.
+4. A completion RPC collects generation, execution status and resident IDs.
+   The Scheduler releases unused capacity after validating all reports.
+   A lost reply is retried before the next reservation. A partial rank
+   failure closes the affected sessions across ranks.
+
+For a single AR block the Scheduler rounds the committed token span up to
+pages per local branch, including any initial prefill. Longer rollouts
+reserve the visible sink and recent window plus one in-flight span.
+Segmented models use the declared retained and pending bounds. These are
+peak reservations. Existing pages of the selected session or its LRU victim
+count toward that peak. Scratch and cross-attention buffers stay Worker-local.
+
+For NoisyKV the Scheduler builds each distinct Cell plan once per invocation
+and walks local writes, prior handoffs, remote receives and last uses for
+each rank. Concurrent batch members receive disjoint slots. The Worker
+continues to enforce publication, transfer completion and retention.
+The two control RPCs exchange metadata, while KV tensors stay in rank-local
+pools or travel through the existing pipeline transport.
 
 ## History lifecycle
 
@@ -180,10 +215,8 @@ and retryable NoisyKV release through the shared manager.
 CPU tests do not validate distributed NCCL ordering, real model quality,
 throughput or long-running stability.
 
-Scheduler-owned reservations, per-rank grants and same-Session service queuing
-are deferred. The common plan format is the proposed handoff boundary. A
-Scheduler integration needs model-specific chunk or Cell counts and the
-rank-local pool geometry before it can produce grants. Existing
-prefix/CFG/connector ownership is unchanged. Distributed model validation and
-matched quality/performance acceptance remain required before advertising
-those configurations as validated.
+[`test_scheduler_grants.py`](gh-file:tests/diffusion/ar_diffusion/test_scheduler_grants.py)
+exercises a separate CPU process, engine and executor routing, segmented
+reuse, NoisyKV batch continuation, stale grants and lost completion replies.
+Same-session service queuing and distributed validation of the grant protocol
+remain separate work.

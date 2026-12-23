@@ -19,10 +19,12 @@ Cosmos port) reuses unchanged. Three concerns live here:
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -215,6 +217,30 @@ class ChunkWindowManager(SlidingWindowManager):
         # The chunk-window policy's window size, in tokens, taken from the
         # selected cache spec alongside the chunk geometry.
         self.sliding_window: int = self.kv_cache_spec.sliding_window
+        self.granted_blocks: deque[KVCacheBlock] | None = None
+
+    def allocate_new_blocks(self, request_id: str, num_tokens: int, num_tokens_main_model: int) -> list[KVCacheBlock]:
+        """Extend the native table only with pages assigned to this wave."""
+        pages = self.granted_blocks
+        if pages is None:
+            return super().allocate_new_blocks(request_id, num_tokens, num_tokens_main_model)
+        table = self.req_to_blocks[request_id]
+        count = -(-num_tokens // self.block_size) - len(table)
+        if count <= 0:
+            return []
+        # A rollout can turn the window several times. A granted page becomes
+        # writable again only after native eviction or segment retirement.
+        selected = []
+        for _ in range(len(pages)):
+            page = pages[0]
+            pages.rotate(-1)
+            if page.ref_cnt == 0:
+                selected.append(page)
+                if len(selected) == count:
+                    self.block_pool.touch(selected)
+                    table.extend(selected)
+                    return selected
+        raise RuntimeError(f"Scheduler KV grant exhausted for {request_id!r}, need {count} pages")
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         spec = self.kv_cache_spec

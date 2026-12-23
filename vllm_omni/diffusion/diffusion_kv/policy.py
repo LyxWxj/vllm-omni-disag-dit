@@ -145,6 +145,7 @@ class DiffusionKVSlotPolicy:
         self.layer_offset = layer_offset
         self.free = [list(range(capacity - 1, -1, -1)) for _ in range(num_layers)]
         self.keys: dict[VersionKey, int] = {}
+        self.granted_starts: dict[VersionKey, int] | None = None
 
     def local_layer(self, key: VersionKey) -> int:
         """Map remote versions into the same layer-local pool as their receivers."""
@@ -154,6 +155,11 @@ class DiffusionKVSlotPolicy:
     def allocate(self, key: VersionKey, num_tokens: int) -> bool:
         if num_tokens > self.tokens_per_slot:
             raise ValueError(f"KV version needs {num_tokens} tokens, slot capacity is {self.tokens_per_slot}")
+        if self.granted_starts is not None:
+            if key not in self.granted_starts:
+                raise RuntimeError(f"Missing Scheduler KV grant for version {key!r}")
+            self.install(key, self.granted_starts[key])
+            return True
         if key in self.keys:
             return True
         free = self.free[self.local_layer(key)]
@@ -161,6 +167,19 @@ class DiffusionKVSlotPolicy:
             return False
         self.keys[key] = free.pop()
         return True
+
+    def install(self, key: VersionKey, first_block: int) -> None:
+        """Bind a specific already-reserved slot, including a retained version."""
+        slot, offset = divmod(first_block, self.blocks_per_slot)
+        if offset or not 0 <= slot < self.capacity:
+            raise ValueError(f"Invalid version slot start {first_block}")
+        if self.keys.get(key) == slot:
+            return
+        free = self.free[self.local_layer(key)]
+        if key in self.keys or slot not in free:
+            raise RuntimeError(f"Conflicting KV grant for version {key!r} at slot {slot}")
+        free.remove(slot)
+        self.keys[key] = slot
 
     def release(self, key: VersionKey) -> None:
         slot = self.keys.pop(key, None)
@@ -181,6 +200,8 @@ class DiffusionKVSlotPolicy:
 
 
 class _VersionSlotPrimitive:
+    supports_request_reservations = False
+
     def __init__(self, cache: KVCacheManager, policy: DiffusionKVSlotPolicy) -> None:
         self.cache = cache
         self.policy = policy

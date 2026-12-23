@@ -15,6 +15,7 @@ import time
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from types import AsyncGeneratorType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -534,6 +535,16 @@ class DiffusionEngine:
             self.execute_fn = self.executor.execute_step
         else:
             self.execute_fn = self.executor.execute_batch
+        # Deployments can select the AR runner directly or via an engine default.
+        runner_path = (
+            getattr(self.od_config, "diffusion_model_runner_cls", None) or self.default_diffusion_model_runner_cls
+        )
+        if isinstance(runner_path, str) and runner_path:
+            grant_scheduler = getattr(resolve_obj_by_qualname(runner_path), "kv_grant_scheduler_cls", None)
+            if grant_scheduler is not None:
+                grants = grant_scheduler(self.od_config.num_gpus or 1)
+                self.scheduler.kv_grants = grants
+                self.execute_fn = partial(grants.execute, self.executor, self.execute_fn)
 
     def _log_execution_mode(self, od_config: OmniDiffusionConfig) -> None:
         if self.execution_mode == DiffusionExecutionMode.REQUEST_BATCH:
