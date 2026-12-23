@@ -107,7 +107,7 @@ flowchart LR
 | Platform backend | Native page geometry, metadata construction, and kernel selection | Model-specific token semantics |
 
 `DiffusionKVCacheManager` accepts `KVCacheConfig` and routes allocation through
-a policy-created primitive bound to its native `KVCacheManager`. Its MoT
+policy member functions bound to its native `KVCacheManager`. Its MoT
 instance runs in the Scheduler, groups and atomically allocates the internal
 sequences for one request, then publishes `DiffusionKVMetadata` over the
 Worker-owned physical pool. AR-Diffusion uses the same manager to reserve

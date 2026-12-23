@@ -42,8 +42,9 @@ Diffusion supplies worker attention specs to the native KV planner and uses
 its default grouping. Its model-config adapter declares that it does not use
 a registered model's custom `SupportsKVCacheGrouping` hook.
 
-`DiffusionKVCacheManager` accepts `KVCacheConfig` and binds the native
-`KVCacheManager` to a policy-created allocation primitive. MoT request
+`DiffusionKVCacheManager` accepts `KVCacheConfig`, creates the native
+`KVCacheManager` and binds its allocation policy to that manager. The policy
+implements allocation primitives as member functions. MoT request
 reservation and AR window/segment paths use native sequence allocation.
 NoisyKV's slot policy uses layer-local fixed slots over the shared
 `DiffusionKVBlockStorage` representation. Retained owners, active invocations

@@ -45,9 +45,10 @@ Backend-specific staging growth and model-private conditioning remain explicit.
 `DiffusionKVCacheManager` owns sequence registration, retained-history
 registration, active-invocation ownership, LRU selection and release. Its
 constructor always receives a `KVCacheConfig` and creates the native
-`KVCacheManager`. An allocation policy binds that native manager to one
-`DiffusionKVAllocationPrimitive`. The shared manager calls the primitive for
-owner validation, allocation, block-table lookup, release and layer lookup.
+`KVCacheManager`. Its allocation policy binds to that native manager and
+implements owner validation, allocation, block-table lookup, release and layer
+lookup as member functions. The shared manager calls those policy members.
+Each policy stays bound to one native manager for its lifetime.
 MoT and AR sequences share one ID registry. The AR runner exposes the manager
 as `kv_cache_manager`.
 
@@ -56,12 +57,12 @@ as `kv_cache_manager`.
 | MoT prompt and CFG rows | `reserve_request` atomically reserves native vLLM sequence blocks | `publish_request` publishes stable prefixes and `DiffusionKVMetadata` describes worker rows |
 | AR frame window and sink | `NativeSequenceKVPolicy` binds the native sequence allocator to the shared manager | `ChunkWindowManager` selects retained frames and compacts storage coordinates |
 | AR immutable segments | `NativeSequenceKVPolicy` binds the native sequence allocator to the shared manager | `ARDiffusionSegmentedKVState` publishes complete segments and selects retained handles |
-| NoisyKV versions | `DiffusionKVSlotPolicy.primitive(native_manager)` allocates fixed slots in the configured block-ID range | `NoisyKVState` selects versions by chunk, denoise step, layer, completion and last use |
+| NoisyKV versions | `DiffusionKVSlotPolicy.allocate` allocates fixed slots in the configured block-ID range | `NoisyKVState` selects versions by chunk, denoise step, layer, completion and last use |
 
 Window and segment branches allocate from the native vLLM block pool. NoisyKV
 uses layer-local fixed-capacity slots, with each slot covering contiguous block
 IDs in its `KVCacheConfig` and contiguous storage in `DiffusionKVBlockStorage`.
-`DiffusionKVBlockCache` sees only the manager's allocation primitive when it
+`DiffusionKVBlockCache` uses the manager's shared allocation interface when it
 resolves owners, block tables and layers. Its `owner_span` and `copy_into`
 operations provide zero-copy K/V views for NoisyKV transport while AR-Diffusion
 uses the same block tables and flat layer views.

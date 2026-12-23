@@ -9,7 +9,7 @@ from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor
 from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockCache
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVAdmissionError, DiffusionKVCacheManager
-from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVSlotPolicy
+from vllm_omni.diffusion.diffusion_kv.policy import BlockOwner, DiffusionKVSlotPolicy
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVContext, DiffusionKVRequest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -78,6 +78,36 @@ def _slot_manager(policy: DiffusionKVSlotPolicy) -> DiffusionKVCacheManager:
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
     )
+
+
+@pytest.mark.parametrize("version_slots", [False, True])
+def test_manager_dispatches_allocation_to_policy_members(version_slots: bool, mocker):
+    manager = (
+        _slot_manager(DiffusionKVSlotPolicy(capacity=2, num_layers=1, blocks_per_slot=1, block_size=BLOCK_SIZE))
+        if version_slots
+        else _manager(8)
+    )
+    policy = manager._allocation_policy
+    if version_slots:
+        owner: BlockOwner = ("version", 0, 0, 0)
+    else:
+        sequence = _request("sequence", 0)
+        manager.register_sequence(sequence)
+        owner = sequence
+
+    allocate = mocker.spy(policy, "allocate")
+    assert manager.allocate(owner, BLOCK_SIZE)
+    allocate.assert_called_once_with(owner, BLOCK_SIZE, prefix=None)
+
+    blocks = manager.block_ids(owner)
+    policy.bind(manager.native_manager)
+    other = _manager(8)
+    with pytest.raises(RuntimeError, match="already bound to another cache"):
+        policy.bind(other.native_manager)
+    assert manager.block_ids(owner) == blocks
+    manager.release(owner)
+    manager.close()
+    other.close()
 
 
 def test_shared_lifecycle_publishes_mot_prefix_and_releases_all_cfg_rows():

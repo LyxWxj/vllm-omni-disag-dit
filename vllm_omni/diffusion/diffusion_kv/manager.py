@@ -75,9 +75,9 @@ class DiffusionKVCacheManager:
             enable_caching=enable_prefix_caching,
         )
         self._allocation_policy = allocation_policy or NativeSequenceKVPolicy()
-        self._primitive = self._allocation_policy.primitive(self.native_manager)
         if enable_prefix_caching and not self._allocation_policy.supports_request_reservations:
             raise ValueError("Prefix caching requires native sequence blocks")
+        self._allocation_policy.bind(self.native_manager)
         self.max_model_len = max_model_len
         self.hash_block_size = hash_block_size
         self._empty_pool_num_free_blocks = self.native_manager.block_pool.get_num_free_blocks()
@@ -85,7 +85,7 @@ class DiffusionKVCacheManager:
     def register_sequence(self, sequence: DiffusionKVSequence) -> None:
         if sequence.request_id in self.sequences:
             raise ValueError(f"Diffusion KV request ID {sequence.request_id!r} is already active")
-        self._primitive.register_sequence(sequence)
+        self._allocation_policy.register_sequence(sequence)
         self.sequences[sequence.request_id] = sequence
 
     def require_current_sequence(self, sequence: DiffusionKVSequence) -> None:
@@ -103,23 +103,23 @@ class DiffusionKVCacheManager:
         """Reserve a writable span. False signals temporary pool pressure."""
         if num_tokens <= 0:
             raise ValueError(f"num_tokens must be positive, got {num_tokens}")
-        self._primitive.validate_owner(owner, self.sequences)
-        return self._primitive.allocate(owner, num_tokens, prefix=prefix)
+        self._allocation_policy.validate_owner(owner, self.sequences)
+        return self._allocation_policy.allocate(owner, num_tokens, prefix=prefix)
 
     def block_ids(self, owner: BlockOwner) -> BlockTable:
         """Return the owner's physical block IDs, grouped in attention order."""
-        self._primitive.validate_owner(owner, self.sequences)
-        return self._primitive.block_ids(owner)
+        self._allocation_policy.validate_owner(owner, self.sequences)
+        return self._allocation_policy.block_ids(owner)
 
     def release(self, owner: BlockOwner) -> None:
-        self._primitive.validate_owner(owner, self.sequences)
-        sequence_id = self._primitive.release(owner)
+        self._allocation_policy.validate_owner(owner, self.sequences)
+        sequence_id = self._allocation_policy.release(owner)
         if sequence_id is not None:
             del self.sequences[sequence_id]
 
     def owner_layer(self, owner: BlockOwner) -> int:
         """Return the storage layer assigned to a version-slot owner."""
-        return self._primitive.owner_layer(owner)
+        return self._allocation_policy.owner_layer(owner)
 
     def get_or_create_history(
         self,
@@ -408,4 +408,4 @@ class DiffusionKVCacheManager:
             self.release_history(owner)
         for sequence in tuple(self.sequences.values()):
             self.release(sequence)
-        self._primitive.close()
+        self._allocation_policy.close()
