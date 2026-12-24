@@ -242,7 +242,7 @@ def test_version_manager_rejects_native_reservation_before_registering_state():
     manager = _slot_manager(DiffusionKVSlotPolicy(capacity=1, num_layers=1, blocks_per_slot=1, block_size=4))
     with pytest.raises(RuntimeError, match="version slots"):
         manager.reserve_request("image", (_request("image", 0),))
-    with pytest.raises(RuntimeError, match="version slots"):
+    with pytest.raises(TypeError, match="version-slot owner"):
         manager.register_sequence(_request("image", 0))
     assert not manager.sequences
     assert not manager.has_request("image")

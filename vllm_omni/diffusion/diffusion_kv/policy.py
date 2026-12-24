@@ -33,9 +33,7 @@ class DiffusionKVAllocationPolicy(Protocol):
 
     def bind(self, cache: KVCacheManager) -> None: ...
 
-    def register_sequence(self, sequence: DiffusionKVSequence) -> None: ...
-
-    def validate_owner(self, owner: BlockOwner, sequences: dict[str, DiffusionKVSequence]) -> None: ...
+    def validate_owner(self, owner: BlockOwner) -> None: ...
 
     def allocate(
         self,
@@ -72,14 +70,9 @@ class NativeSequenceKVPolicy:
             raise RuntimeError("Native sequence KV policy is not bound to a cache")
         return self._cache
 
-    def register_sequence(self, sequence: DiffusionKVSequence) -> None:
-        del sequence
-
-    def validate_owner(self, owner: BlockOwner, sequences: dict[str, DiffusionKVSequence]) -> None:
+    def validate_owner(self, owner: BlockOwner) -> None:
         if isinstance(owner, tuple):
             raise TypeError("Native sequence allocation does not accept version-slot owners")
-        if sequences.get(owner.request_id) is not owner:
-            raise RuntimeError(f"Diffusion KV request {owner.request_id!r} has no matching active adapter")
 
     def allocate(
         self,
@@ -156,12 +149,7 @@ class DiffusionKVSlotPolicy:
             raise RuntimeError("Diffusion KV slot policy is not bound to a cache")
         return self._cache
 
-    def register_sequence(self, sequence: DiffusionKVSequence) -> None:
-        del sequence
-        raise RuntimeError("This diffusion KV manager uses version slots")
-
-    def validate_owner(self, owner: BlockOwner, sequences: dict[str, DiffusionKVSequence]) -> None:
-        del sequences
+    def validate_owner(self, owner: BlockOwner) -> None:
         if not isinstance(owner, tuple):
             raise TypeError("Version-slot allocation requires a version-slot owner")
 

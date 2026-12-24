@@ -85,13 +85,18 @@ class DiffusionKVCacheManager:
     def register_sequence(self, sequence: DiffusionKVSequence) -> None:
         if sequence.request_id in self.sequences:
             raise ValueError(f"Diffusion KV request ID {sequence.request_id!r} is already active")
-        self._allocation_policy.register_sequence(sequence)
+        self._allocation_policy.validate_owner(sequence)
         self.sequences[sequence.request_id] = sequence
 
     def require_current_sequence(self, sequence: DiffusionKVSequence) -> None:
         """Validate an adapter against the manager's active sequence registry."""
         if self.sequences.get(sequence.request_id) is not sequence:
             raise RuntimeError(f"Diffusion KV request {sequence.request_id!r} has no matching active adapter")
+
+    def _validate_owner(self, owner: BlockOwner) -> None:
+        if not isinstance(owner, tuple):
+            self.require_current_sequence(owner)
+        self._allocation_policy.validate_owner(owner)
 
     def allocate(
         self,
@@ -103,16 +108,16 @@ class DiffusionKVCacheManager:
         """Reserve a writable span. False signals temporary pool pressure."""
         if num_tokens <= 0:
             raise ValueError(f"num_tokens must be positive, got {num_tokens}")
-        self._allocation_policy.validate_owner(owner, self.sequences)
+        self._validate_owner(owner)
         return self._allocation_policy.allocate(owner, num_tokens, prefix=prefix)
 
     def block_ids(self, owner: BlockOwner) -> BlockTable:
         """Return the owner's physical block IDs, grouped in attention order."""
-        self._allocation_policy.validate_owner(owner, self.sequences)
+        self._validate_owner(owner)
         return self._allocation_policy.block_ids(owner)
 
     def release(self, owner: BlockOwner) -> None:
-        self._allocation_policy.validate_owner(owner, self.sequences)
+        self._validate_owner(owner)
         sequence_id = self._allocation_policy.release(owner)
         if sequence_id is not None:
             del self.sequences[sequence_id]
