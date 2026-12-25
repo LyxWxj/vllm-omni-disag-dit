@@ -14,7 +14,6 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
-from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
 from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVBlockGrant
 from vllm_omni.diffusion.distributed.member_batch import ExecutionBatch
@@ -44,7 +43,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.grants import (
     WindowDemand,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
-from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVCache, NoisyKVPolicy, NoisyKVState
+from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVPolicy, NoisyKVState
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
@@ -168,8 +167,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         super().__init__(vllm_config, od_config, device)
         self.ar_diffusion_kv_config = resolve_ar_diffusion_kv_config(od_config)
         self.kv_cache: ARDiffusionKVCache | None = None
-        self.noisy_kv_cache: NoisyKVCache | None = None
-        self.kv_cache_manager: DiffusionKVCacheManager | None = None
         self._ar_diffusion_capability: SupportsARDiffusionPipeline | None = None
         self._ar_diffusion_noisy_kv_capability: SupportsARDiffusionNoisyKV | None = None
         self._ar_diffusion_kv_cache_spec: ARDiffusionKVCacheSpec | None = None
@@ -185,18 +182,18 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self._grant_successful = False
 
     def _kv_residency(self) -> frozenset[int]:
-        if self.noisy_kv_cache is not None:
-            manager = self.noisy_kv_cache.cache_manager
+        if self.kv_cache is not None and self.kv_cache.noisy is not None:
+            manager = self.kv_cache.cache_manager
             return frozenset(block for seq in manager.sequences.values() for block in manager.block_ids(seq)[0])
         return frozenset(block for state in self._sessions.values() for block in state.resident_block_ids())
 
     def kv_execution_request(self, output: DiffusionSchedulerOutput) -> KVExecutionRequest:
         """Describe the next wave without opening, evicting or resetting a session."""
-        assert self.kv_cache_manager is not None
-        config = self.kv_cache_manager.native_manager.kv_cache_config
+        cache = self.kv_cache
+        assert cache is not None
+        config = cache.cache_manager.native_manager.kv_cache_config
         resident = self._kv_residency()
-        if self.noisy_kv_cache is not None:
-            noisy = self.noisy_kv_cache
+        if cache.noisy is not None:
             if not isinstance(self.pipeline, SupportsNoisyKVSchedule):
                 raise TypeError("Scheduler-managed Noisy KV requires ar_diffusion_kv_schedule()")
             schedules = tuple(self.pipeline.ar_diffusion_kv_schedule(item.req) for item in output.scheduled_new_reqs)
@@ -207,22 +204,21 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             temporary = []
             recycled = []
             for binding, schedule in schedules:
-                sequence = noisy.cache_manager.sequences.get(binding.owner)
+                sequence = cache.cache_manager.sequences.get(binding.owner)
                 if sequence is not None:
                     if not binding.reset:
                         continue
-                    recycled.extend(noisy.cache_manager.block_ids(sequence)[0])
+                    recycled.extend(cache.cache_manager.block_ids(sequence)[0])
                 count = NoisyKVPolicy.required_blocks(schedule)
                 if binding.persist:
                     persistent += count
                 else:
                     temporary.append(count)
-            demand = RingDemand(persistent, tuple(temporary), noisy.max_batch_size, tuple(recycled))
+            demand = RingDemand(persistent, tuple(temporary), cache.max_batch_size, tuple(recycled))
             return KVExecutionRequest(config, resident, demand, owners)
 
-        cache = self.kv_cache
         spec = self._ar_diffusion_kv_cache_spec
-        assert cache is not None and spec is not None
+        assert spec is not None
         frames = cache.frames_per_block
         session_id = output.scheduled_request_ids[0]
         if output.scheduled_new_reqs:
@@ -259,7 +255,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             raise RuntimeError("Stale or mismatched Scheduler KV grant")
         self._grant_generation = grant.generation
         self._grant_successful = False
-        cache = self.noisy_kv_cache or self.kv_cache
+        cache = self.kv_cache
         assert cache is not None
         native = cache.cache_manager.native_manager
         window = native.coordinator.single_type_managers[0]
@@ -300,14 +296,12 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             for session_id in tuple(self._sessions):
                 self._release_session(session_id, reset_model=False, reason="unload", suppress_errors=True)
         finally:
-            if self.kv_cache_manager is not None:
-                self.kv_cache_manager.close()
-                self.kv_cache_manager = None
+            if self.kv_cache is not None:
+                self.kv_cache.cache_manager.close()
             self._ar_diffusion_capability = None
             self._ar_diffusion_noisy_kv_capability = None
             self._ar_diffusion_kv_cache_spec = None
             self.kv_cache = None
-            self.noisy_kv_cache = None
             self._session_capacity = 0
             self._active_stepwise_request_id = None
             self._stepwise_chunk_started.clear()
@@ -385,7 +379,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self._ar_diffusion_noisy_kv_capability = capability
         avail = self._available_memory_bytes() if available_bytes is None else available_bytes
         layer_offset = int(getattr(getattr(self.pipeline, "transformer", None), "start_layer", 0) or 0)
-        self.noisy_kv_cache = NoisyKVCache(
+        self.kv_cache = ARDiffusionKVCache.for_noisy(
             spec,
             dtype=self.od_config.dtype,
             device=self.device,
@@ -394,11 +388,10 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             available_bytes=avail,
             layer_offset=layer_offset,
         )
-        self.kv_cache_manager = self.noisy_kv_cache.cache_manager
         logger.info(
             "AR-Diffusion noisy KV: capacity=%d reserved_bytes=%d layers=%d H=%d G=%d R=%d S=%d planes=%d",
-            self.noisy_kv_cache.capacity,
-            self.noisy_kv_cache.reserved_bytes,
+            self.kv_cache.capacity,
+            self.kv_cache.reserved_bytes,
             spec.num_layers,
             spec.max_history_chunks,
             layer_groups,
@@ -492,8 +485,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             agree_staging_allocation=self._agree_segmented_allocation,
             device=self.device,
         )
-        self.kv_cache_manager = self.kv_cache.cache_manager
-        self._sessions = cast(OrderedDict[str, ARDiffusionKVState], self.kv_cache_manager.histories)
+        self._sessions = cast(OrderedDict[str, ARDiffusionKVState], self.kv_cache.cache_manager.histories)
         self._session_capacity = self.kv_cache.session_capacity
         logger.info(
             "AR-Diffusion KV cache: blocks=%d layers=%d local_kv_heads=%d head_size=%d "
@@ -601,9 +593,9 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             raise
 
     def _get_or_create_session(self, session_id: str) -> ARDiffusionKVState:
-        if self.kv_cache_manager is None:
+        if self.kv_cache is None:
             raise RuntimeError("AR-Diffusion session requested before KV cache initialization")
-        return self.kv_cache_manager.get_or_create_history(
+        return self.kv_cache.cache_manager.get_or_create_history(
             session_id,
             lambda: self._new_session_state(session_id),
             capacity=self._session_capacity,
@@ -652,8 +644,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 yield
             if synchronize:
                 current_omni_platform.synchronize()
-                assert self.kv_cache_manager is not None
-                self.kv_cache_manager.finish_request(session_id)
+                assert self.kv_cache is not None
+                self.kv_cache.cache_manager.finish_request(session_id)
         except ARDiffusionRequestRejectedError:
             # Admission rejection is guaranteed to occur before any session or
             # KV mutation, so retain the paid-for history for a corrected retry.
@@ -719,17 +711,19 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
 
     def release_noisy_kv(self, kv_id: str) -> None:
         """Drop retained Noisy PP blocks for ``kv_id`` via the cache owner."""
-        if self.noisy_kv_cache is None:
+        cache = self.kv_cache
+        if cache is None or cache.noisy is None:
             return
-        self.noisy_kv_cache.release_session(kv_id)
+        cache.noisy.release_session(kv_id)
         logger.debug("AR-Diffusion released noisy KV id=%s", kv_id)
 
     def _bound_noisy_kv(self) -> AbstractContextManager[None]:
         """Bind the already-built Noisy KV pool for one mainline invocation."""
         capability = self._ar_diffusion_noisy_kv_capability
-        if capability is None or self.noisy_kv_cache is None:
+        cache = self.kv_cache
+        if capability is None or cache is None or cache.noisy is None:
             raise RuntimeError("Noisy KV capability missing after initialization")
-        state = NoisyKVState(self.noisy_kv_cache)
+        state = NoisyKVState(cache)
         return capability.bind_ar_diffusion_noisy_kv(state)
 
     def _scheduled_noisy_kv_lifecycles(
@@ -959,8 +953,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 # itself rather than leave cleanup to the scheduler's next cycle.
                 current_omni_platform.synchronize()
                 if not errored:
-                    assert self.kv_cache_manager is not None
-                    self.kv_cache_manager.finish_request(session_id)
+                    assert self.kv_cache is not None
+                    self.kv_cache.cache_manager.finish_request(session_id)
         except Exception:
             self._fail_closed_stepwise(request_id)
             raise

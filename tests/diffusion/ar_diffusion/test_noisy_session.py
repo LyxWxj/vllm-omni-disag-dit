@@ -29,9 +29,9 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
     ARDiffusionNoisyKVSpec,
-    NoisyKVCache,
     NoisyKVState,
 )
 from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
@@ -74,12 +74,12 @@ class _OrderRecorder:
 def _raise_chunk_base(self, scheduler_output, od_config):
     """``execute_model_batch`` stand-in that fails after allocating a peer row."""
     del scheduler_output, od_config
-    _seed(self.noisy_kv_cache, "session-b")
+    _seed(self.kv_cache, "session-b")
     raise ValueError("chunk_base must be non-negative, got -1")
 
 
-def _cache(*, history: int = 2) -> NoisyKVCache:
-    return NoisyKVCache(
+def _cache(*, history: int = 2) -> ARDiffusionKVCache:
+    return ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=1,
@@ -146,8 +146,7 @@ def _bare_noisy_runner() -> ARDiffusionModelRunner:
     runner.pipeline = object()
     runner.ar_diffusion_kv_config = ARDiffusionKVConfig(enable=True)
     runner.kv_cache = None
-    runner.noisy_kv_cache = _cache()
-    runner.kv_cache_manager = runner.noisy_kv_cache.cache_manager
+    runner.kv_cache = _cache()
     runner._ar_diffusion_capability = None
     runner._ar_diffusion_noisy_kv_capability = SimpleNamespace(bind_ar_diffusion_noisy_kv=lambda state: _NullCM(state))
     runner._ar_diffusion_kv_cache_spec = None
@@ -162,8 +161,10 @@ def _bare_noisy_runner() -> ARDiffusionModelRunner:
 @pytest.mark.parametrize("active", [False, True])
 def test_unload_releases_noisy_history_and_pool(active: bool):
     runner = _bare_noisy_runner()
-    cache = runner.noisy_kv_cache
-    manager = runner.kv_cache_manager
+    assert not hasattr(runner, "noisy_kv_cache")
+    assert not hasattr(runner, "kv_cache_manager")
+    cache = runner.kv_cache
+    manager = runner.kv_cache.cache_manager
     state = NoisyKVState(cache)
     state.begin_request("world", build_cell_plan(_schedule()), chunk_tokens=4, persist=True)
     if not active:
@@ -179,14 +180,13 @@ def test_unload_releases_noisy_history_and_pool(active: bool):
     assert values() is None
     assert not manager.histories
     assert not manager.active_histories
-    assert runner.kv_cache_manager is None
-    assert runner.noisy_kv_cache is None
+    assert runner.kv_cache is None
     runner.close_weight_runtime()
 
 
 def test_unload_preserves_noisy_pool_for_transport_wait_retry(monkeypatch):
     runner = _bare_noisy_runner()
-    cache = runner.noisy_kv_cache
+    cache = runner.kv_cache
     state = NoisyKVState(cache)
     state.begin_request("world", build_cell_plan(_schedule()), chunk_tokens=4)
 
@@ -194,17 +194,16 @@ def test_unload_preserves_noisy_pool_for_transport_wait_retry(monkeypatch):
         raise RuntimeError("pending KV transfer")
 
     with monkeypatch.context() as patch:
-        patch.setattr(cache.transport, "wait_sends", fail_wait)
+        patch.setattr(cache.noisy.transport, "wait_sends", fail_wait)
         with pytest.raises(RuntimeError, match="pending KV transfer"):
             runner.close_weight_runtime()
 
-    assert runner.noisy_kv_cache is cache
-    assert runner.kv_cache_manager is cache.cache_manager
+    assert runner.kv_cache is cache
+    assert runner.kv_cache.cache_manager is cache.cache_manager
     assert cache.cache_manager.active_histories["world"] is state
     assert "world" in cache.cache_manager.sequences
     runner.close_weight_runtime()
-    assert runner.noisy_kv_cache is None
-    assert runner.kv_cache_manager is None
+    assert runner.kv_cache is None
 
 
 def test_prior_plan_sources_and_cross_rank_handoff():
@@ -250,7 +249,7 @@ def test_session_continuity_validated_before_reusing_table():
     state = NoisyKVState(cache)
     first = _schedule(chunks=2)
     _seed(cache, "world", first)
-    previous = cache.policy("world")
+    previous = cache.noisy.policy("world")
     for schedule, error in [
         (_schedule(chunk_base=2, num_denoise_steps=2), "structural_key"),
         (_schedule(chunk_base=3), "expected chunk_base"),
@@ -259,8 +258,8 @@ def test_session_continuity_validated_before_reusing_table():
         plan = build_cell_plan(schedule, prior_history=expected_prior_cells(schedule))
         with pytest.raises(ValueError, match=error):
             state.begin_request("world", plan, chunk_tokens=4)
-        assert cache.policy("world") is previous
-    cache.release_session("world")
+        assert cache.noisy.policy("world") is previous
+    cache.noisy.release_session("world")
     with pytest.raises(ValueError, match="missing history"):
         state.begin_request("world", plan, chunk_tokens=4)
 
@@ -275,7 +274,7 @@ def test_session_continuation_reuses_one_table_across_long_rollouts():
         plan = build_cell_plan(schedule, prior_history=expected_prior_cells(schedule))
         ctx.enqueue("world", plan, chunk_tokens=4, persist=True)
         run_cell_pipeline(ctx=ctx, members={"world": _CountingAdapter()})
-        tables.append(cache.policy("world").block_ids)
+        tables.append(cache.noisy.policy("world").block_ids)
         assert not cache.cache_manager.active_histories
     assert len(tables[0]) == 2
     assert tables[0] == tables[1] == tables[2]
@@ -309,16 +308,16 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
 
     runner = _bare_noisy_runner()
     key = _schedule().structural_key()
-    _seed(runner.noisy_kv_cache, "world")
+    _seed(runner.kv_cache, "world")
     runner.reset_session("world")
-    assert "world" not in runner.noisy_kv_cache.cache_manager.sequences
-    _seed(runner.noisy_kv_cache, "world")
+    assert "world" not in runner.kv_cache.cache_manager.sequences
+    _seed(runner.kv_cache, "world")
     runner.close_session("world")
-    assert "world" not in runner.noisy_kv_cache.cache_manager.sequences
+    assert "world" not in runner.kv_cache.cache_manager.sequences
 
     # Batch failure for B/C must not wipe retained session A.
     runner = _bare_noisy_runner()
-    cache = runner.noisy_kv_cache
+    cache = runner.kv_cache
     _seed(cache, "session-a")
 
     monkeypatch.setattr(dmr.DiffusionModelRunner, "execute_model_batch", _raise_chunk_base)
@@ -333,12 +332,12 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
             od_config=SimpleNamespace(),
         )
     assert "session-a" in cache.cache_manager.sequences
-    assert cache.policy("session-a").schedule.structural_key() == key
+    assert cache.noisy.policy("session-a").schedule.structural_key() == key
     assert "session-b" not in cache.cache_manager.sequences
 
     # Batch shares single-request lifecycle: reset clears before bind; close releases after.
     runner = _bare_noisy_runner()
-    cache = runner.noisy_kv_cache
+    cache = runner.kv_cache
     _seed(cache, "world")
     monkeypatch.setattr(
         dmr.DiffusionModelRunner,
@@ -379,7 +378,7 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
     # No stub on ``_prepare_noisy_kv_lifecycles``: if the guard ran after reset,
     # the pool key and structural binding below would already be gone.
     runner = _bare_noisy_runner()
-    cache = runner.noisy_kv_cache
+    cache = runner.kv_cache
     _seed(cache, "world")
     with pytest.raises(ValueError, match="same session"):
         runner.execute_model_batch(
@@ -392,4 +391,4 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
             od_config=SimpleNamespace(),
         )
     assert "world" in cache.cache_manager.sequences
-    assert cache.policy("world").schedule.structural_key() == key
+    assert cache.noisy.policy("world").schedule.structural_key() == key

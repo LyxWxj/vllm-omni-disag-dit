@@ -15,9 +15,9 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     build_cell_plan,
     union_wait_ready,
 )
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
     ARDiffusionNoisyKVSpec,
-    NoisyKVCache,
     NoisyKVState,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import compute_slot_mapping
@@ -26,7 +26,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import paged_w
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _cache(**kwargs) -> NoisyKVCache:
+def _cache(**kwargs) -> ARDiffusionKVCache:
     spec = ARDiffusionNoisyKVSpec(
         num_layers=2,
         num_kv_heads=2,
@@ -36,12 +36,20 @@ def _cache(**kwargs) -> NoisyKVCache:
         max_history_chunks=6,
         num_planes=kwargs.get("num_planes", 1),
     )
-    return NoisyKVCache(
+    return ARDiffusionKVCache.for_noisy(
         spec,
         dtype=torch.float32,
         device=torch.device("cpu"),
         max_batch_size=kwargs.get("max_batch_size", 1),
     )
+
+
+def test_noisy_mode_uses_the_common_ar_cache_owner():
+    cache = _cache(num_planes=2)
+
+    assert cache.noisy is not None
+    assert cache.noisy.cache_manager is cache.cache_manager
+    assert cache.noisy.blocks is cache.blocks
 
 
 @pytest.mark.parametrize("planes", [1, 3])
@@ -50,10 +58,10 @@ def test_capacity_includes_planes_and_native_null_block(planes):
     assert cache.capacity == 2 * (6 + 2)
     size = 2 * planes * 2 * (cache.capacity + 1) * 4 * 2 * 4 * torch.float32.itemsize
     assert cache.reserved_bytes == size
-    args = dict(spec=cache.spec, dtype=torch.float32, device=torch.device("cpu"), max_batch_size=2)
+    args = dict(spec=cache.noisy.spec, dtype=torch.float32, device=torch.device("cpu"), max_batch_size=2)
     with pytest.raises(RuntimeError, match="budget"):
-        NoisyKVCache(**args, available_bytes=size - 1)
-    assert NoisyKVCache(**args, available_bytes=size).reserved_bytes == size
+        ARDiffusionKVCache.for_noisy(**args, available_bytes=size - 1)
+    assert ARDiffusionKVCache.for_noisy(**args, available_bytes=size).reserved_bytes == size
 
 
 def _history_plan() -> CellPlan:
@@ -75,7 +83,7 @@ def test_reset_releases_active_and_persistent_tables():
     manager = cache.cache_manager
     for owner in ("A", "B"):
         state.begin_request(owner, _history_plan(), chunk_tokens=4, persist=True)
-    assert set(cache.policy("A").block_ids).isdisjoint(cache.policy("B").block_ids)
+    assert set(cache.noisy.policy("A").block_ids).isdisjoint(cache.noisy.policy("B").block_ids)
     state.finish_request("A")
     assert set(manager.active_histories) == {"B"}
     state.reset_all()
@@ -87,11 +95,11 @@ def test_ring_admission_failure_preserves_existing_table():
     cache = _cache()
     state = NoisyKVState(cache)
     state.begin_request("A", _history_plan(), chunk_tokens=4)
-    blocks = cache.policy("A").block_ids
+    blocks = cache.noisy.policy("A").block_ids
     with pytest.raises(RuntimeError, match="exhausted"):
         state.begin_request("B", _history_plan(), chunk_tokens=4)
     assert set(cache.cache_manager.sequences) == {"A"}
-    assert cache.policy("A").block_ids == blocks
+    assert cache.noisy.policy("A").block_ids == blocks
     state.finish_request("A")
     state.begin_request("B", _history_plan(), chunk_tokens=4)
     state.finish_request("B")
@@ -103,18 +111,18 @@ def test_same_step_planes_share_a_table_and_keep_independent_values():
     state = NoisyKVState(cache)
     plan = build_cell_plan(CellSchedule(4, 2, 2, 1, Ordering.SAME_STEP, 2, blocks=2))
     state.begin_request("A", plan, chunk_tokens=4)
-    policy = cache.policy("A")
+    policy = cache.noisy.policy("A")
     assert len(policy.block_ids) == 4
     assert policy.block_id((1, 0, 0)) == policy.block_id((1, 1, 1))
     for step in (0, 1):
-        k, v = cache.chunk_views("A", (1, step, 0))
+        k, v = cache.noisy.chunk_views("A", (1, step, 0))
         k.fill_(step + 1)
         v.fill_(-step - 1)
     sink = (0, 2, 0)
-    cache.chunk_views("A", sink)[0].fill_(42)
-    cache.publish_sink("A", sink)
+    cache.noisy.chunk_views("A", sink)[0].fill_(42)
+    cache.noisy.publish_sink("A", sink)
     for step in (0, 1):
-        k, v = cache.chunk_views("A", (1, step, 0))
+        k, v = cache.noisy.chunk_views("A", (1, step, 0))
         assert (k == step + 1).all() and (v == -step - 1).all()
         assert (cache.blocks.layer_storage(0, step).keys[policy.block_id(sink)] == 42).all()
 
@@ -126,8 +134,10 @@ def test_cached_write_slots_match_compute_slot_mapping(chunk_tokens, start_block
     state = NoisyKVState(cache)
     device = torch.device("cpu")
     got = state._cached_write_slots(start_block, chunk_tokens, device)
-    write_blocks = list(range(start_block, start_block + chunk_tokens // cache.spec.block_size))
-    expect = compute_slot_mapping(write_blocks, torch.arange(chunk_tokens, dtype=torch.long), cache.spec.block_size)
+    write_blocks = list(range(start_block, start_block + chunk_tokens // cache.noisy.spec.block_size))
+    expect = compute_slot_mapping(
+        write_blocks, torch.arange(chunk_tokens, dtype=torch.long), cache.noisy.spec.block_size
+    )
     torch.testing.assert_close(got, expect)
     # Second call hits cache (same tensor object).
     assert state._cached_write_slots(start_block, chunk_tokens, device) is got
@@ -137,16 +147,16 @@ def test_latest_kv_overwrites_the_same_chunk_and_wraps_at_history_plus_one():
     cache = _cache()
     state = NoisyKVState(cache)
     state.begin_request("A", _history_plan(), chunk_tokens=4)
-    original = cache.chunk_views("A", (0, 0, 0))[0]
+    original = cache.noisy.chunk_views("A", (0, 0, 0))[0]
     original.fill_(17)
     for chunk in range(1, 7):
-        cache.chunk_views("A", (chunk, 1, 0))[0].fill_(chunk)
+        cache.noisy.chunk_views("A", (chunk, 1, 0))[0].fill_(chunk)
     assert (original == 17).all()
-    updated = cache.chunk_views("A", (0, 1, 0))[0]
+    updated = cache.noisy.chunk_views("A", (0, 1, 0))[0]
     assert updated.data_ptr() == original.data_ptr()
     updated.fill_(23)
     assert (original == 23).all()
-    assert cache.chunk_views("A", (7, 0, 0))[0].data_ptr() == original.data_ptr()
+    assert cache.noisy.chunk_views("A", (7, 0, 0))[0].data_ptr() == original.data_ptr()
 
 
 def _vertical_plan() -> CellPlan:
@@ -226,20 +236,20 @@ def test_attention_reads_only_valid_chunk_pages(stages, ordering, chunk, chunk_t
     assert len(sources) == chunk
     source_blocks = [
         cache.blocks.layout.attention_pages(
-            cache.policy("A").block_id(src.version), cache.spec.block_size, chunk_tokens
+            cache.noisy.policy("A").block_id(src.version), cache.noisy.spec.block_size, chunk_tokens
         )
         for src in sources
     ]
     contexts = state.prepare((("A", task),))[0]
     generator = torch.Generator().manual_seed(42)
-    shape = (chunk_tokens, cache.spec.num_kv_heads, cache.spec.head_size)
+    shape = (chunk_tokens, cache.noisy.spec.num_kv_heads, cache.noisy.spec.head_size)
     for context in contexts:  # one layer per cell
         context.key_pool.zero_()
         context.value_pool.zero_()
         unused = torch.ones(context.key_pool.shape[0], dtype=torch.bool)
         keys, values = [], []
         for blocks in source_blocks:
-            start = blocks[0] * cache.spec.block_size
+            start = blocks[0] * cache.noisy.spec.block_size
             key = torch.randn(shape, generator=generator)
             value = torch.randn(shape, generator=generator)
             context.key_pool[start : start + chunk_tokens] = key
@@ -259,13 +269,17 @@ def test_attention_reads_only_valid_chunk_pages(stages, ordering, chunk, chunk_t
             torch.cat(values).transpose(0, 1),
         ).transpose(0, 1)
         inputs = context.to_layer_inputs()
-        actual = paged_write_attn(inputs, query, current_key, current_value, None, None, cache.spec.head_size**-0.5)
+        actual = paged_write_attn(
+            inputs, query, current_key, current_value, None, None, cache.noisy.spec.head_size**-0.5
+        )
         torch.testing.assert_close(actual, expected)
 
         # Changing an unused page must not change the attention output.
         context.key_pool[unused] = 50
         context.value_pool[unused] = -100
-        after = paged_write_attn(inputs, query, current_key, current_value, None, None, cache.spec.head_size**-0.5)
+        after = paged_write_attn(
+            inputs, query, current_key, current_value, None, None, cache.noisy.spec.head_size**-0.5
+        )
         torch.testing.assert_close(after, actual, rtol=0, atol=0)
 
 
@@ -305,7 +319,7 @@ def test_ring_history_matches_every_planned_source(history, ordering, replicas):
             max_chunk_tokens=4,
             max_history_chunks=max(1, history),
         )
-        cache = NoisyKVCache(spec, dtype=torch.float32, device=torch.device("cpu"), max_batch_size=1)
+        cache = ARDiffusionKVCache.for_noisy(spec, dtype=torch.float32, device=torch.device("cpu"), max_batch_size=1)
         state = NoisyKVState(cache)
         state.bind_rank(rank, None)
         state.begin_request("A", plan, chunk_tokens=4)
@@ -318,12 +332,12 @@ def test_ring_history_matches_every_planned_source(history, ordering, replicas):
             context = state.prepare((("A", task),))[0][0]
             cache = state.cache
             for src in plan.sources(task, rank):
-                k, v = cache.chunk_views("A", src.version)
+                k, v = cache.noisy.chunk_views("A", src.version)
                 expected = 1000 + 100 * src.version[0] + 10 * src.version[1] + src.version[2]
                 torch.testing.assert_close(k, torch.full_like(k, expected))
                 torch.testing.assert_close(v, torch.full_like(v, -expected))
             assert context.seq_len == (len(plan.sources(task, rank)) + 1) * 4
-            k, v = cache.chunk_views("A", task)
+            k, v = cache.noisy.chunk_views("A", task)
             value = 1000 + 100 * task[0] + 10 * task[1] + task[2]
             k.fill_(value)
             v.fill_(-value)
@@ -332,10 +346,12 @@ def test_ring_history_matches_every_planned_source(history, ordering, replicas):
             source = states[xfer.src].cache
             target = states[xfer.dst].cache
             for dst, src in zip(
-                target.chunk_views("A", xfer.version), source.chunk_views("A", xfer.version), strict=True
+                target.noisy.chunk_views("A", xfer.version),
+                source.noisy.chunk_views("A", xfer.version),
+                strict=True,
             ):
                 dst.copy_(src)
-            target.publish_sink("A", xfer.version)
+            target.noisy.publish_sink("A", xfer.version)
     for state in states:
         state.end_request("A")
         assert not state.cache.cache_manager.sequences
@@ -364,7 +380,7 @@ def test_same_step_tables_stay_bounded_across_layers_and_requests(groups):
     )
     states = []
     for rank in range(plan.world):
-        cache = NoisyKVCache(
+        cache = ARDiffusionKVCache.for_noisy(
             spec,
             dtype=torch.float32,
             device=torch.device("cpu"),
@@ -376,7 +392,7 @@ def test_same_step_tables_stay_bounded_across_layers_and_requests(groups):
         for req in ("A", "B"):
             state.begin_request(req, plan, chunk_tokens=4)
         states.append(state)
-        a, b = (cache.policy(req).block_ids for req in ("A", "B"))
+        a, b = (cache.noisy.policy(req).block_ids for req in ("A", "B"))
         assert len(a) == len(b) == 20
         assert set(a).isdisjoint(b)
         assert cache.cache_manager.native_manager.block_pool.get_num_free_blocks() == 0

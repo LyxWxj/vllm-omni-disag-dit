@@ -28,7 +28,8 @@ from vllm_omni.diffusion.models.causvid_wan.transformer import StageWanTransform
 from vllm_omni.diffusion.models.causvid_wan.wan_cell import WanCell
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
-from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVCache, NoisyKVState
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
+from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVState
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -474,7 +475,7 @@ def test_pipeline_rejects_token_count_change_before_admission(shape):
     pipeline._chunk_ctx = None
     pipeline._default_shift = CAUSVID_DEFAULT_SHIFT
     pipeline._default_denoise = CAUSVID_DEFAULT_DENOISE_STEPS
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(1, 1, 1, 16, 16, 1),
         dtype=torch.float32,
         device=torch.device("cpu"),
@@ -489,7 +490,7 @@ def test_pipeline_rejects_token_count_change_before_admission(shape):
     with pipeline.bind_ar_diffusion_noisy_kv(ctx.kv):
         with pytest.raises(ValueError, match="does not match preallocated NoisyKV"):
             pipeline.forward(req)
-    assert pipeline.block_size == pipeline.max_chunk_tokens == cache.spec.max_chunk_tokens == 16
+    assert pipeline.block_size == pipeline.max_chunk_tokens == cache.noisy.spec.max_chunk_tokens == 16
     assert not ctx.pending and not ctx.inflight and not cache.cache_manager.sequences
 
 

@@ -24,9 +24,9 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     Ordering,
     build_cell_plan,
 )
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
     ARDiffusionNoisyKVSpec,
-    NoisyKVCache,
     NoisyKVState,
 )
 
@@ -223,7 +223,7 @@ def test_executor_runs_all_slots_r1():
             kv_history_chunks=1,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=2,
             num_kv_heads=2,
@@ -260,7 +260,7 @@ def test_mixed_chunk_tokens_refused_while_inflight():
             kv_history_chunks=1,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=2,
@@ -292,7 +292,7 @@ def test_continuous_batch_two_requests_same_tokens():
             kv_history_chunks=1,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=2,
@@ -330,7 +330,7 @@ def test_executor_releases_versions_when_forward_raises():
             kv_history_chunks=1,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=2,
@@ -402,7 +402,7 @@ def test_sink_bootstrap_requests_are_admitted_sequentially():
             kv_history_chunks=1,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1, num_kv_heads=2, head_size=4, block_size=4, max_chunk_tokens=4, max_history_chunks=1
         ),
@@ -434,7 +434,7 @@ def test_same_rank_clean_receives_final_latent_without_adapter_cache():
             kv_history_chunks=0,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=1,
@@ -517,7 +517,7 @@ def test_mixed_latent_geometry_same_slot_retains_shapes():
     # 1*4*1*2*4 == 1*4*1*4*2 == 32 tokens; pool uses max_chunk_tokens only.
     shape_a = (1, 4, 1, 2, 4)
     shape_b = (1, 4, 1, 4, 2)
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=2,

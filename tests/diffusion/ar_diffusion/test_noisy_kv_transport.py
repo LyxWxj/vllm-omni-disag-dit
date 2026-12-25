@@ -18,9 +18,9 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     Ordering,
     build_cell_plan,
 )
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
     ARDiffusionNoisyKVSpec,
-    NoisyKVCache,
     NoisyKVState,
 )
 from vllm_omni.platforms import current_omni_platform
@@ -136,7 +136,7 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
     spec = ARDiffusionNoisyKVSpec(
         num_layers=2, num_kv_heads=2, head_size=4, block_size=4, max_chunk_tokens=12, max_history_chunks=2
     )
-    cache = NoisyKVCache(spec, dtype=torch.float32, device=device, max_batch_size=1)
+    cache = ARDiffusionKVCache.for_noisy(spec, dtype=torch.float32, device=device, max_batch_size=1)
     state = NoisyKVState(cache)
     state.bind_rank(rank, pp_group)
     plan = build_cell_plan(
@@ -158,7 +158,7 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
     blocks = cache.blocks
     shape = (chunk_tokens, spec.num_kv_heads, spec.head_size)
     layer = xfer.version[2]
-    start = cache.policy("A").block_id(xfer.version) * spec.max_chunk_tokens
+    start = cache.noisy.policy("A").block_id(xfer.version) * spec.max_chunk_tokens
     if rank == xfer.src:
         for li in range(spec.num_layers):
             blocks.key_pools[li].fill_(77)
@@ -177,29 +177,29 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
     state.wait_sends()
     expected_bytes = 2 * chunk_tokens * spec.num_kv_heads * spec.head_size * 4
     if mode not in ("immediate", "retain"):
-        assert cache.transport.await_ready(frozenset()) == (1 if rank == xfer.dst else 0)
+        assert cache.noisy.transport.await_ready(frozenset()) == (1 if rank == xfer.dst else 0)
         torch.distributed.barrier()
-        cache.transport.exchange((), rank=rank, pp_group=pp_group)
+        cache.noisy.transport.exchange((), rank=rank, pp_group=pp_group)
         if mode == "discard":
             if rank == xfer.dst:
                 state.end_request("A")
                 assert "A" not in cache.cache_manager.sequences
-                assert key not in cache.transport._pending_recv
-                assert cache.transport.bytes_received == expected_bytes
+                assert key not in cache.noisy.transport._pending_recv
+                assert cache.noisy.transport.bytes_received == expected_bytes
             torch.distributed.barrier()
             state.end_request("A")
             pp_group.destroy()
             torch.distributed.destroy_process_group()
             return
         assert mode == "delayed"
-        assert cache.transport.await_ready(frozenset({key})) == 0
+        assert cache.noisy.transport.await_ready(frozenset({key})) == 0
     else:
         state.await_ready(slot)
 
     if rank == xfer.src:
         assert state.bytes_sent == expected_bytes
     else:
-        assert cache.transport.bytes_received == expected_bytes
+        assert cache.noisy.transport.bytes_received == expected_bytes
         expected_key = torch.arange(
             chunk_tokens * spec.num_kv_heads * spec.head_size, dtype=torch.float32, device=device
         ).reshape(shape)
@@ -301,7 +301,7 @@ def _sink_pipeline_worker(
             max_chunk_tokens=1,
             max_history_chunks=max(1, history),
         )
-        cache = NoisyKVCache(
+        cache = ARDiffusionKVCache.for_noisy(
             spec,
             dtype=torch.float32,
             device=device,

@@ -49,8 +49,8 @@ constructor always receives a `KVCacheConfig` and creates the native
 implements owner validation, allocation, block-table lookup, release and layer
 lookup as member functions. The shared manager calls those policy members.
 Each policy stays bound to one native manager for its lifetime.
-MoT and AR sequences share one ID registry. The AR runner exposes the manager
-as `kv_cache_manager`.
+MoT and AR sequences share one ID registry. The experimental AR runner reaches
+the manager through its single `kv_cache.cache_manager` owner.
 
 | Path | Allocation through the manager | History policy and attention view |
 | --- | --- | --- |
@@ -67,9 +67,9 @@ chunk block into the smaller pages required by its kernel. NoisyKV overwrites a
 ring entry only when the schedule has moved beyond that entry and transport has
 retired.
 
-`get_or_create_history` registers and orders retained owners. The runner's
-`_sessions` and the Noisy cache's `_active_states` expose the manager's existing
-registries. `finish_request(owner)` preserves policy-selected history, and
+`get_or_create_history` registers and orders retained owners. The AR runner's
+`_sessions` view and Noisy state use the manager's existing registries.
+`finish_request(owner)` preserves policy-selected history, and
 `release_history(owner)` releases the owner's storage. A failed transport wait
 keeps its history entry and slots available for a cleanup retry. Closing the
 manager retires registered histories, sequences and slots.
@@ -81,13 +81,17 @@ its block table in the forward context. Model-facing CFG calls can prepare
 both branches before dispatch, so they bind pages when a rank materializes
 its attention view. NoisyKV preparation allocates each Cell write through
 the shared manager and passes its block IDs to attention. These operations
-consume the enclosing `DiffusionKVBlockGrant`.
+consume the enclosing `DiffusionKVBlockGrant`. The CausVid pipeline reads the
+fixed chunk-token capacity through `SupportsNoisyPPKV.max_chunk_tokens`.
 
-`ARDiffusionKVCache` supplies model geometry, memory sizing, scratch and staging
-buffers, cross-attention storage and attention views. It delegates managed
-sequence allocation and ownership to `DiffusionKVCacheManager`. The model-facing
-`prepare` and `publish` operations and their typed task coordinates continue to
-belong to their execution backends. The common lifecycle protocols live in
+`ARDiffusionKVCache` is the Worker-side owner for both AR paged and NoisyKV
+layouts. It owns one `DiffusionKVCacheManager` and one `DiffusionKVBlockCache`
+allocation. The NoisyKV mode composes a `NoisyKVAdapter` policy/transport
+adapter over those shared primitives. AR mode supplies model geometry, memory
+sizing, scratch and staging buffers, cross-attention storage and paged views.
+Noisy mode supplies Plane geometry and Cell-to-ring mapping. Model-facing
+`prepare` and `publish` operations and typed task coordinates stay with their
+execution states. The common lifecycle protocols live in
 `diffusion/diffusion_kv/lifecycle.py`, with the experimental import path retained
 for existing consumers.
 

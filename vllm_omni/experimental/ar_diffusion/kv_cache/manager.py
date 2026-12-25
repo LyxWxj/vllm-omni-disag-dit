@@ -9,7 +9,7 @@ from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.logger import init_logger
@@ -36,6 +36,9 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
     visible_window_blocks,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import SegmentedStaging
+
+if TYPE_CHECKING:
+    from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVAdapter
 
 _log = init_logger(__name__)
 
@@ -252,17 +255,17 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
 
     def __init__(
         self,
-        config: ARDiffusionKVConfig,
+        config: ARDiffusionKVConfig | None = None,
         *,
-        num_layers: int,
-        num_kv_heads: int,
-        head_size: int,
-        dtype: torch.dtype,
-        block_size: int,
-        max_model_len: int,
-        available_bytes: int,
-        kv_branches: tuple[ARDiffusionKVBranchSpec, ...],
-        session_capacity: int,
+        num_layers: int | None = None,
+        num_kv_heads: int | None = None,
+        head_size: int | None = None,
+        dtype: torch.dtype | None = None,
+        block_size: int | None = None,
+        max_model_len: int | None = None,
+        available_bytes: int | None = None,
+        kv_branches: tuple[ARDiffusionKVBranchSpec, ...] | None = None,
+        session_capacity: int | None = None,
         cross_attention_lengths: dict[str, int] | None = None,
         cross_attention_kv_heads: dict[str, int] | None = None,
         device: torch.device | None = None,
@@ -273,7 +276,45 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         segmented: ARDiffusionSegmentedKVSpec | None = None,
         agree_staging_allocation: Callable[[bool], bool] | None = None,
         visibility_block_size: int | None = None,
+        noisy_spec: ARDiffusionNoisyKVSpec | None = None,
+        max_batch_size: int = 1,
+        gpu_memory_fraction: float = 1.0,
+        layer_offset: int = 0,
     ) -> None:
+        self.noisy: NoisyKVAdapter | None = None
+        if noisy_spec is not None:
+            if any(
+                value is not None
+                for value in (config, num_layers, num_kv_heads, head_size, block_size, max_model_len, kv_branches)
+            ):
+                raise ValueError("NoisyKV construction cannot include AR-Diffusion paged-cache arguments")
+            if dtype is None or device is None:
+                raise ValueError("NoisyKV construction requires dtype and device")
+            self._init_noisy(
+                noisy_spec, dtype, device, max_batch_size, gpu_memory_fraction, available_bytes, layer_offset
+            )
+            return
+
+        if any(
+            value is None
+            for value in (
+                config,
+                num_layers,
+                num_kv_heads,
+                head_size,
+                dtype,
+                block_size,
+                max_model_len,
+                available_bytes,
+                kv_branches,
+                session_capacity,
+            )
+        ):
+            raise ValueError("AR-Diffusion paged-cache construction is missing required geometry")
+        assert config is not None
+        assert num_layers is not None and num_kv_heads is not None and head_size is not None
+        assert dtype is not None and block_size is not None and max_model_len is not None
+        assert available_bytes is not None and kv_branches is not None and session_capacity is not None
         if not config.enable:
             raise ValueError("ARDiffusionKVCache built with a disabled ARDiffusionKVConfig")
         if config.window_chunks is None:
@@ -295,6 +336,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             )
 
         self.config = config
+        self.noisy_spec = None
         self.segmented_spec = segmented
         self._agree_staging_allocation = agree_staging_allocation or bool
         self.kv_branches = kv_branches
@@ -589,6 +631,86 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             self.blocks = DiffusionKVBlockCache(layout)
             self.segmented_staging.clear()
             raise RuntimeError("AR-Diffusion segmented KV pool allocation failed on a worker") from error
+
+    @classmethod
+    def for_noisy(
+        cls,
+        spec: ARDiffusionNoisyKVSpec,
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+        max_batch_size: int,
+        gpu_memory_fraction: float = 1.0,
+        available_bytes: int | None = None,
+        layer_offset: int = 0,
+    ) -> ARDiffusionKVCache:
+        """Build the same cache owner with NoisyKV layout and lifecycle policy."""
+        return cls(
+            dtype=dtype,
+            device=device,
+            noisy_spec=spec,
+            max_batch_size=max_batch_size,
+            gpu_memory_fraction=gpu_memory_fraction,
+            available_bytes=available_bytes,
+            layer_offset=layer_offset,
+        )
+
+    def _init_noisy(
+        self,
+        spec: ARDiffusionNoisyKVSpec,
+        dtype: torch.dtype,
+        device: torch.device,
+        max_batch_size: int,
+        gpu_memory_fraction: float,
+        available_bytes: int | None,
+        layer_offset: int,
+    ) -> None:
+        """Initialize NoisyKV storage under the common AR cache owner."""
+        from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVAdapter
+
+        if not 0.0 < gpu_memory_fraction <= 1.0:
+            raise ValueError(f"gpu_memory_fraction must be in (0, 1], got {gpu_memory_fraction}")
+        self.noisy_spec = spec
+        self.max_batch_size = max(1, max_batch_size)
+        self.layer_offset = layer_offset
+        self.device = torch.device(device)
+        self.dtype = dtype
+        self.num_layers = spec.num_layers
+        self.num_kv_heads = spec.num_kv_heads
+        self.head_size = spec.head_size
+        self.block_size = spec.block_size
+        self.capacity = self.max_batch_size * (spec.max_history_chunks + 2)
+        layout = DiffusionKVBlockLayout(
+            num_planes=spec.num_planes,
+            num_layers=spec.num_layers,
+            num_blocks=self.capacity + 1,
+            tokens_per_block=spec.max_chunk_tokens,
+            num_heads=spec.num_kv_heads,
+            head_dim=spec.head_size,
+        )
+        self.reserved_bytes = layout.nbytes(dtype.itemsize)
+        if available_bytes is not None and self.reserved_bytes > (budget := int(available_bytes * gpu_memory_fraction)):
+            raise RuntimeError(f"NoisyKV budget too small: budget={budget} required_bytes={self.reserved_bytes}")
+
+        window = spec.max_history_chunks + 2
+        self.spec = ChunkWindowSpec(
+            block_size=spec.max_chunk_tokens,
+            chunk_size=spec.max_chunk_tokens,
+            window_chunks=window,
+            sliding_window=window * spec.max_chunk_tokens,
+            num_kv_heads=spec.num_kv_heads,
+            head_size=spec.head_size,
+            dtype=dtype,
+        )
+        layer_names = [f"noisy_layer_{i}" for i in range(spec.num_layers)]
+        self.cache_manager = build_diffusion_kv_manager(
+            self.spec, layer_names, layout.num_blocks, self.spec.sliding_window
+        )
+        self.manager = self.cache_manager.native_manager
+        self.num_blocks = layout.num_blocks
+        self.blocks = DiffusionKVBlockCache(layout)
+        self.blocks.allocate_storage(dtype=dtype, device=self.device, zero_block_ids=(0,))
+        self.noisy = NoisyKVAdapter(self, spec, layer_offset)
 
     def _allocate_storage(self) -> None:
         if not self._allocate_tensors:

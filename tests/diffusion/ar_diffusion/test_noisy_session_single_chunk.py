@@ -18,9 +18,9 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel import (
     run_cell_pipeline,
 )
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import expected_prior_cells
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
     ARDiffusionNoisyKVSpec,
-    NoisyKVCache,
     NoisyKVState,
 )
 
@@ -65,8 +65,8 @@ def _schedule(*, chunk_base: int, chunks: int = 1, persistent: bool = False) -> 
     )
 
 
-def _cache() -> NoisyKVCache:
-    return NoisyKVCache(
+def _cache() -> ARDiffusionKVCache:
+    return ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=1,
@@ -81,7 +81,7 @@ def _cache() -> NoisyKVCache:
     )
 
 
-def _run(cache: NoisyKVCache, session_id: str, plan, *, persist: bool = False) -> _Recorder:
+def _run(cache: ARDiffusionKVCache, session_id: str, plan, *, persist: bool = False) -> _Recorder:
     kv = NoisyKVState(cache)
     ctx = ARDiffusionCellContext(
         spec=CellRunSpec(topology=CellTopology(step_replicas=1, layer_groups=1), rank=0),
@@ -102,7 +102,7 @@ def test_persistent_single_chunk_same_step_writes_and_retains_its_sink():
     recorder = _run(cache, "session", plan, persist=True)
 
     assert (0, 1, 0) in produced, "persistent request skipped the clean sink"
-    policy = cache.policy("session")
+    policy = cache.noisy.policy("session")
     assert policy.block_id((0, 1, 0)) == policy.block_ids[-1]
     assert len(recorder.seq_lens) == 2, "persistent admission must execute the noisy cell and clean sink"
     assert len(policy.block_ids) == 4
@@ -116,7 +116,7 @@ def test_single_chunk_same_step_continuation_reads_sink_within_view_width():
     prior = expected_prior_cells(continuation)
 
     assert prior == frozenset({(0, 1, 0), (2, 0, 0), (3, 0, 0)})
-    assert len({cache.policy("session").block_id(cell) for cell in prior}) == 3
+    assert len({cache.noisy.policy("session").block_id(cell) for cell in prior}) == 3
     plan = build_cell_plan(continuation, prior_history=prior)
     recorder = _run(cache, "session", plan, persist=True)
 

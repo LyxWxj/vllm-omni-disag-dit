@@ -630,11 +630,11 @@ class CausVidWanPipeline(nn.Module):
         seed = int(extra.get("seed", getattr(req.sampling_params, "seed", 0) or 0))
         chunk_tokens = self.transformer.seq_len_for_latent(shape)
         # The KV pool is fixed at load time; requests cannot resize it by changing pipeline fields.
-        spec = ctx.kv.cache.spec
-        if chunk_tokens != spec.max_chunk_tokens:
+        max_chunk_tokens = ctx.kv.max_chunk_tokens
+        if chunk_tokens != max_chunk_tokens:
             raise ValueError(
                 f"latent_shape token count {chunk_tokens} does not match preallocated NoisyKV "
-                f"max_chunk_tokens={spec.max_chunk_tokens}"
+                f"max_chunk_tokens={max_chunk_tokens}"
             )
         ctx.enqueue(kv_id, plan, chunk_tokens=chunk_tokens, persist=persist)
 

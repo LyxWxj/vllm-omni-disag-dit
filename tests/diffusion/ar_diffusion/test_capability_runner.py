@@ -201,8 +201,6 @@ def make_runner(
     )
     runner.od_config.ar_diffusion_kv_config = runner.ar_diffusion_kv_config
     runner.kv_cache = None
-    runner.noisy_kv_cache = None
-    runner.kv_cache_manager = None
     runner._ar_diffusion_capability = None
     runner._ar_diffusion_noisy_kv_capability = None
     runner._ar_diffusion_kv_cache_spec = None
@@ -932,7 +930,6 @@ def test_worker_release_held_request_closes_segmented_kv_without_another_wave():
     runner = make_runner(pipeline, step_execution=True, preallocate=False)
     runner._ar_diffusion_capability = pipeline
     runner.kv_cache = cache = make_cache()
-    runner.kv_cache_manager = cache.cache_manager
     runner._sessions = cache.cache_manager.histories
     free = cache.manager.block_pool.get_num_free_blocks()
     owner = make_state(cache, "held")
@@ -968,7 +965,7 @@ def test_worker_release_held_request_closes_segmented_kv_without_another_wave():
 def test_runner_routes_session_and_sequence_lifecycle_through_shared_manager(monkeypatch):
     pipeline = CapablePipeline(dreamzero_like_spec())
     runner = make_runner(pipeline)
-    manager = runner.kv_cache_manager
+    manager = runner.kv_cache.cache_manager
     assert isinstance(manager, DiffusionKVCacheManager)
     assert runner.kv_cache.cache_manager is manager
     assert runner._sessions is manager.histories
@@ -997,7 +994,7 @@ def test_runner_routes_session_and_sequence_lifecycle_through_shared_manager(mon
 
 def test_partial_session_creation_rolls_back_registered_branches(monkeypatch):
     runner = make_runner(CapablePipeline(dreamzero_like_spec()))
-    manager = runner.kv_cache_manager
+    manager = runner.kv_cache.cache_manager
     begin_request = runner.kv_cache.begin_request
 
     def reject_negative(request_id):

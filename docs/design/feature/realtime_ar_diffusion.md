@@ -166,11 +166,12 @@ calls its `finish_request(session_id)` at a successful request or emitted-chunk
 boundary, and `release_history(session_id)` on close, reset or eviction. Model
 hooks run through the runner's release callback.
 
-`ARDiffusionKVState` implements the per-session policy. Its branch adapters and
-immutable segments allocate and release native vLLM blocks through the same
-manager. `ARDiffusionKVCache` supplies storage geometry and views. NoisyKV
-registers its invocation owners and allocates layer-local version slots through
-the manager. Transport waits complete before a policy returns slots. Failed
+`ARDiffusionKVState` implements the per-session AR policy. Its branch adapters
+and immutable segments allocate and release native vLLM blocks through the
+manager owned by `ARDiffusionKVCache`. The same cache owner allocates NoisyKV's
+Plane-major block tensors and composes `NoisyKVAdapter` for Cell-to-ring mapping
+and transport. NoisyKV registers its invocation owners through the same
+manager. Transport waits complete before a policy returns slots. Failed
 waits preserve the owner's registration and storage for cleanup retry. The
 [shared manager contract](ar_diffusion_kv_backends.md#shared-cache-manager)
 describes the common interfaces and backend-specific responsibilities.

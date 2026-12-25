@@ -10,8 +10,9 @@
 
 `ARDiffusionEngine` is an opt-in diffusion backend for pipelines that keep
 autoregressive attention KV across requests. The engine only selects
-`ARDiffusionModelRunner`; the runner owns paged KV pools, session lookup, LRU
-eviction, and failure cleanup.
+`ARDiffusionModelRunner`; the runner owns one `ARDiffusionKVCache`, session
+lookup, LRU eviction, and failure cleanup. The cache composes the NoisyKV
+layout and Cell policy when the pipeline opts into NoisyKV.
 
 A pipeline opts in by implementing `SupportsARDiffusionPipeline`. Its immutable
 `ARDiffusionKVCacheSpec` reports worker-local KV geometry and policy:

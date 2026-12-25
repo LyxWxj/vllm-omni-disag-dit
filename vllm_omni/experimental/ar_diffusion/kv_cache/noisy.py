@@ -11,8 +11,6 @@ from typing import Any, ClassVar, cast
 import torch
 import torch.distributed as dist
 
-from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockCache
-from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import (
     PRIOR_HANDOFF_SLOT,
     Cell,
@@ -25,8 +23,7 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     union_wait_ready,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
-from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionRequestAdapter, build_diffusion_kv_manager
-from vllm_omni.experimental.ar_diffusion.kv_cache.paged import ChunkWindowSpec
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache, ARDiffusionRequestAdapter
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedLayerInputs,
     _layer_idx_tensor,
@@ -125,7 +122,7 @@ def _global_rank(pp_group: Any, group_rank: int) -> int:
 
 
 class NoisyKVTransport:
-    def __init__(self, cache: NoisyKVCache) -> None:
+    def __init__(self, cache: NoisyKVAdapter) -> None:
         self.cache = cache
         self._pending_recv: dict[tuple[str, Cell], tuple[list[Any], int]] = {}
         self._send_handles: list[Any] = []
@@ -217,56 +214,14 @@ class NoisyKVSequence(ARDiffusionRequestAdapter):
     policy: NoisyKVPolicy
 
 
-class NoisyKVCache:
-    def __init__(
-        self,
-        spec: ARDiffusionNoisyKVSpec,
-        *,
-        dtype: torch.dtype,
-        device: torch.device,
-        max_batch_size: int,
-        gpu_memory_fraction: float = 1.0,
-        available_bytes: int | None = None,
-        layer_offset: int = 0,
-    ) -> None:
-        if not 0.0 < gpu_memory_fraction <= 1.0:
-            raise ValueError(f"gpu_memory_fraction must be in (0, 1], got {gpu_memory_fraction}")
+class NoisyKVAdapter:
+    """NoisyKV policy and transport over an ``ARDiffusionKVCache`` allocation."""
+
+    def __init__(self, owner: ARDiffusionKVCache, spec: ARDiffusionNoisyKVSpec, layer_offset: int) -> None:
+        self.cache_manager = owner.cache_manager
+        self.blocks = owner.blocks
         self.spec = spec
-        self.max_batch_size = max(1, max_batch_size)
         self.layer_offset = layer_offset
-        self.device = torch.device(device)
-        # One write, H history chunks and room for an optional fixed clean sink.
-        # vLLM reserves one additional null block for the entire rank.
-        self.capacity = self.max_batch_size * (spec.max_history_chunks + 2)
-        layout = DiffusionKVBlockLayout(
-            num_planes=spec.num_planes,
-            num_layers=spec.num_layers,
-            num_blocks=self.capacity + 1,
-            tokens_per_block=spec.max_chunk_tokens,
-            num_heads=spec.num_kv_heads,
-            head_dim=spec.head_size,
-        )
-        self.reserved_bytes = layout.nbytes(dtype.itemsize)
-        if available_bytes is not None and self.reserved_bytes > (budget := int(available_bytes * gpu_memory_fraction)):
-            raise RuntimeError(f"NoisyKV budget too small: budget={budget} required_bytes={self.reserved_bytes}")
-        # A native block spans one complete chunk. Only the attention view
-        # subdivides it into smaller pages, even after a fragmented grant.
-        window = spec.max_history_chunks + 2
-        cache_spec = ChunkWindowSpec(
-            block_size=spec.max_chunk_tokens,
-            chunk_size=spec.max_chunk_tokens,
-            window_chunks=window,
-            sliding_window=window * spec.max_chunk_tokens,
-            num_kv_heads=spec.num_kv_heads,
-            head_size=spec.head_size,
-            dtype=dtype,
-        )
-        layer_names = [f"noisy_layer_{i}" for i in range(spec.num_layers)]
-        self.cache_manager = build_diffusion_kv_manager(
-            cache_spec, layer_names, layout.num_blocks, cache_spec.sliding_window
-        )
-        self.blocks = DiffusionKVBlockCache(layout)
-        self.blocks.allocate_storage(dtype=dtype, device=self.device, zero_block_ids=(0,))
         self.transport = NoisyKVTransport(self)
 
     def policy(self, req: str) -> NoisyKVPolicy:
@@ -302,8 +257,11 @@ class NoisyKVCache:
 class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCacheLifecycle[str]):
     """Per-invocation attention views over session-owned block tables."""
 
-    def __init__(self, cache: NoisyKVCache) -> None:
+    def __init__(self, cache: ARDiffusionKVCache) -> None:
+        if cache.noisy is None:
+            raise ValueError("NoisyKVState requires an ARDiffusionKVCache configured for NoisyKV")
         self.cache = cache
+        self.noisy = cache.noisy
         self._plans: dict[str, CellPlan] = {}
         self._persistent: set[str] = set()
         self._prepared_tasks: set[tuple[str, Cell]] = set()
@@ -319,12 +277,16 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         self._prepare_buf_width: int = -1
 
     @property
+    def max_chunk_tokens(self) -> int:
+        return self.noisy.spec.max_chunk_tokens
+
+    @property
     def bytes_sent(self) -> int:
-        return self.cache.transport.bytes_sent
+        return self.noisy.transport.bytes_sent
 
     @property
     def bytes_received(self) -> int:
-        return self.cache.transport.bytes_received
+        return self.noisy.transport.bytes_received
 
     def bind_rank(self, rank: int, pp_group: Any | None) -> None:
         if self._plans and rank != self._rank:
@@ -333,10 +295,10 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         self._pp_group = pp_group
 
     def wait_sends(self) -> None:
-        self.cache.transport.wait_sends()
+        self.noisy.transport.wait_sends()
 
     def begin_request(self, req: str, plan: CellPlan, *, chunk_tokens: int, persist: bool = False) -> None:
-        spec = self.cache.spec
+        spec = self.noisy.spec
         schedule = plan.schedule
         if not 0 < chunk_tokens <= spec.max_chunk_tokens or chunk_tokens % spec.block_size:
             raise ValueError("chunk_tokens must fit max_chunk_tokens and be a positive multiple of block_size")
@@ -350,7 +312,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         if persist and schedule.ordering is Ordering.SAME_STEP and not schedule.same_step_has_sink:
             raise ValueError("Persistent Same-Step requires a clean sink")
         if req in manager.sequences:
-            previous = self.cache.policy(req)
+            previous = self.noisy.policy(req)
             if (
                 previous.schedule.structural_key() != schedule.structural_key()
                 or previous.chunk_tokens != chunk_tokens
@@ -382,7 +344,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             self._persistent.add(req)
 
     def chunk_tokens(self, req: str) -> int:
-        return self.cache.policy(req).chunk_tokens
+        return self.noisy.policy(req).chunk_tokens
 
     def set_inflight(self, inflight: Sequence[Inflight]) -> None:
         self._inflight = tuple(inflight)
@@ -391,7 +353,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         if owner not in self._plans:
             return
         if owner in self._persistent:
-            self.cache.transport.drain(owner)
+            self.noisy.transport.drain(owner)
             self.cache.cache_manager.deactivate_history(owner, self)
             self._persistent.remove(owner)
             self._plans.pop(owner)
@@ -410,7 +372,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         if manager.histories.get(req, self) is not self:
             raise RuntimeError(f"Noisy KV owner {req!r} is active in another state")
         if req in manager.sequences:
-            self.cache.transport.drain(req)
+            self.noisy.transport.drain(req)
             manager.release(manager.sequences[req])
         manager.forget_history(req, self)
         self._plans.pop(req, None)
@@ -422,7 +384,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         if any(state is not self for state in manager.active_histories.values()):
             raise RuntimeError("Cannot reset a Noisy KV cache with requests active in another state")
         for req in tuple(manager.histories):
-            self.cache.release_session(req)
+            self.noisy.release_session(req)
         self._inflight = ()
         self._clear_prepare_caches()
 
@@ -479,7 +441,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         hit = self._write_slots_cache.get(key)
         if hit is not None and hit.device == device:
             return hit
-        base = start_block * self.cache.spec.block_size
+        base = start_block * self.noisy.spec.block_size
         slots = torch.arange(chunk_tokens, dtype=torch.long, device=device) + base
         self._write_slots_cache[key] = slots
         return slots
@@ -494,7 +456,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
                 raise ValueError(f"Noisy KV owner {req!r} has no active request")
             if not plan.owns(task, self._rank):
                 raise ValueError(f"Noisy KV task {task} is not scheduled locally for owner {req!r}")
-        spec = self.cache.spec
+        spec = self.noisy.spec
         pool = self.cache.blocks
         h = spec.max_history_chunks
         sink = int(any(plan.schedule.same_step_has_sink for plan in self._plans.values()))
@@ -508,7 +470,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         assert self._seq_lens_dev is not None
         share_bufs = len(tasks) <= 1
         for req, task in tasks:
-            policy = self.cache.policy(req)
+            policy = self.noisy.policy(req)
             chunk_tokens = policy.chunk_tokens
             srcs = self._plans[req].sources(task, self._rank)
             blocks: list[int] = []
@@ -531,7 +493,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             block_table = self._block_table_dev if share_bufs else self._block_table_dev.clone()
             seq_lens = self._seq_lens_dev if share_bufs else self._seq_lens_dev.clone()
             video_slots = self._cached_write_slots(write_blocks[0], chunk_tokens, device)
-            local_layer = self.cache.local_layer(task)
+            local_layer = self.noisy.local_layer(task)
             key_pool, value_pool = pool.slot_views(local_layer, policy.plane(task, spec.num_planes))
             batch.append(
                 [
@@ -561,11 +523,11 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             if (req, task) not in self._prepared_tasks:
                 raise RuntimeError(f"Noisy KV task {task} was not prepared for owner {req!r}")
         for req, task in tasks:
-            self.cache.publish_sink(req, task)
+            self.noisy.publish_sink(req, task)
         self._prepared_tasks.difference_update((req, task) for req, task in tasks)
 
     def exchange(self, slot: int) -> None:
-        self.cache.transport.exchange(union_transfers(self._inflight, slot), rank=self._rank, pp_group=self._pp_group)
+        self.noisy.transport.exchange(union_transfers(self._inflight, slot), rank=self._rank, pp_group=self._pp_group)
 
     def exchange_and_await_prior_handoffs(self, global_slot: int) -> None:
         """Exchange prior-history KV for requests whose first cell is ``global_slot``.
@@ -579,12 +541,12 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             return
         transfers = union_transfers(starting, global_slot + PRIOR_HANDOFF_SLOT)
         if transfers:
-            self.cache.transport.exchange(transfers, rank=self._rank, pp_group=self._pp_group)
+            self.noisy.transport.exchange(transfers, rank=self._rank, pp_group=self._pp_group)
             self.wait_sends()
-            self.cache.transport.await_ready(frozenset((x.req, x.version) for x in transfers if x.dst == self._rank))
+            self.noisy.transport.await_ready(frozenset((x.req, x.version) for x in transfers if x.dst == self._rank))
 
     def await_ready(self, slot: int) -> int:
-        return self.cache.transport.await_ready(union_wait_ready(self._inflight, slot, self._rank))
+        return self.noisy.transport.await_ready(union_wait_ready(self._inflight, slot, self._rank))
 
     def await_task_sources(self, tasks: tuple[tuple[str, Cell], ...]) -> int:
         """Wait remote history KV before attention reads it (first or later consume)."""
@@ -596,7 +558,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             for src in plan.sources(task, self._rank):
                 if src.owner != self._rank:
                     wanted.add((req, src.version))
-        return self.cache.transport.await_ready(frozenset(wanted))
+        return self.noisy.transport.await_ready(frozenset(wanted))
 
     def drain(self) -> None:
-        self.cache.transport.drain()
+        self.noisy.transport.drain()

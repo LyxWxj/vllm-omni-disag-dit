@@ -274,6 +274,9 @@ class SupportsNoisyPPKV(Protocol):
     ``slot`` arguments are global pipeline tick indices, not inflight lists.
     """
 
+    @property
+    def max_chunk_tokens(self) -> int: ...
+
     def bind_rank(self, rank: int, pp_group: Any | None) -> None: ...
 
     def begin_request(

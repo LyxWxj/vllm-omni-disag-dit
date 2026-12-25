@@ -134,8 +134,8 @@ ARDiffusionModelRunner (experimental)
 1. The pipeline builds a `CellSchedule` from request `extra_args` and calls
    `build_cell_plan()` (pure function, no torch).
 2. `ARDiffusionModelRunner` binds an `ARDiffusionCellContext` over a
-   `SupportsNoisyPPKV` backend (today: experimental `NoisyKVState` on a shared
-   `NoisyKVCache`) for the request.
+   `SupportsNoisyPPKV` backend (today: experimental `NoisyKVState` using the
+   NoisyKV policy component of the runner's `ARDiffusionKVCache`) for the request.
 3. `run_cell_pipeline()` admits inflight plans, runs one cell per tick on each
    rank, and overlaps KV / activation P2P with compute.
 4. Rank 0 gathers finished chunk latents (or streams them) for VAE decode.
@@ -225,7 +225,9 @@ and absolute chunk positions. `end_request(req, retain=...)` remains the
 compatibility boundary; `retain=()` clears history explicitly.
 
 Implemented in `vllm_omni/experimental/ar_diffusion/kv_cache/noisy.py`
-(`NoisyKVCache` / `NoisyKVState`). Stays experimental; not graduated with
+(`NoisyKVAdapter` / `NoisyKVState`). The runner's `ARDiffusionKVCache` owns the
+manager and block tensors, while `NoisyKVAdapter` supplies Cell/ring mapping and
+transport. This path stays experimental; not graduated with
 the plan/executor. Mainline only sees `SupportsNoisyPPKV` on the cell
 context.
 
@@ -298,10 +300,10 @@ when `D=1`) runs clean only for chunk 0. `kv_history_chunks: 0` removes recent
 history but retains the Same-Step sink.
 
 KV assembly is `SupportsARDiffusionNoisyKV`: `ar_diffusion_noisy_kv_spec()`
-and `bind_ar_diffusion_noisy_kv()`. The runner allocates, binds, and releases
-that pool around the existing request entry. It does not open a Cell mode, and
-it does not choose the executor from `noisy_kv_cache is not None`. The pipeline
-builds the plan and calls `run_cell_pipeline` from its request `forward`.
+and `bind_ar_diffusion_noisy_kv()`. The runner builds one `ARDiffusionKVCache`
+with a NoisyKV policy component, then binds and releases its state around the
+existing request entry. It does not open a Cell mode. The pipeline builds the
+plan and calls `run_cell_pipeline` from its request `forward`.
 
 ## Testing
 

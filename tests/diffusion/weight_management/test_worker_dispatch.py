@@ -243,6 +243,22 @@ def test_ar_reload_releases_old_session_and_pipeline():
     runner._sessions = OrderedDict()
     runner._stepwise_chunk_started = {}
     runner._new_session_state = lambda session_id: SimpleNamespace(release_history=lambda sid: None)
+    manager = SimpleNamespace(histories=runner._sessions)
+
+    def get_or_create_history(owner, create, *, capacity, evict):
+        del capacity, evict
+        if owner not in manager.histories:
+            manager.histories[owner] = create()
+        return manager.histories[owner]
+
+    def release_history(owner):
+        history = manager.histories.pop(owner, None)
+        if history is not None:
+            history.release_history(owner)
+
+    manager.get_or_create_history = get_or_create_history
+    manager.release_history = release_history
+    manager.close = lambda: None
     closed = []
     states = []
     for generation in range(2):
@@ -250,8 +266,7 @@ def test_ar_reload_releases_old_session_and_pipeline():
             close_ar_diffusion_session=lambda sid, gen=generation: closed.append((gen, sid))
         )
         runner._ar_diffusion_noisy_kv_capability = runner.pipeline
-        runner.kv_cache = object()
-        runner.noisy_kv_cache = None
+        runner.kv_cache = SimpleNamespace(cache_manager=manager)
         runner._session_capacity = 1
         states.append(runner._get_or_create_session("default"))
         runner.close_weight_runtime()
