@@ -7,6 +7,7 @@ from __future__ import annotations
 import gc
 import weakref
 from collections import OrderedDict
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -32,8 +33,6 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
     ARDiffusionNoisyKVSpec,
     NoisyKVCache,
     NoisyKVState,
-    clean_history_cells,
-    prior_history_in_pool,
 )
 from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -53,11 +52,9 @@ def _make_request(request_id: str = "r0", **extra) -> OmniDiffusionRequest:
 class _OrderRecorder:
     """Wrap two NoisyKVState methods so their call order is observable."""
 
-    def __init__(self, kv: NoisyKVState, *, order: list[str], plan, cache: NoisyKVCache) -> None:
+    def __init__(self, kv: NoisyKVState, *, order: list[str]) -> None:
         self.kv = kv
         self.order = order
-        self.plan = plan
-        self.cache = cache
         self._orig_prior = kv.exchange_and_await_prior_handoffs
         self._orig_prepare = kv.prepare
 
@@ -71,18 +68,13 @@ class _OrderRecorder:
 
     def prepare(self, tasks):
         self.order.append("prepare")
-        for req, task in tasks:
-            for src in self.plan.sources(task, 0):
-                key = (req, *src.version)
-                if not self.cache.has_version(key):
-                    self.cache.allocate_version(key)
         return self._orig_prepare(tasks)
 
 
 def _raise_chunk_base(self, scheduler_output, od_config):
     """``execute_model_batch`` stand-in that fails after allocating a peer row."""
     del scheduler_output, od_config
-    self.noisy_kv_cache.allocate_version(("session-b", 0, 1, 0))
+    _seed(self.noisy_kv_cache, "session-b")
     raise ValueError("chunk_base must be non-negative, got -1")
 
 
@@ -98,9 +90,7 @@ def _cache(*, history: int = 2) -> NoisyKVCache:
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=1,
-        step_replicas=1,
     )
 
 
@@ -115,6 +105,12 @@ def _schedule(**kwargs) -> CellSchedule:
     )
     base.update(kwargs)
     return CellSchedule(**base)
+
+
+def _seed(cache, owner, schedule=None):
+    state = NoisyKVState(cache)
+    state.begin_request(owner, build_cell_plan(schedule or _schedule()), chunk_tokens=4, persist=True)
+    state.finish_request(owner)
 
 
 class _CountingAdapter(CellAdapter):
@@ -169,13 +165,11 @@ def test_unload_releases_noisy_history_and_pool(active: bool):
     cache = runner.noisy_kv_cache
     manager = runner.kv_cache_manager
     state = NoisyKVState(cache)
-    cell = (0, 1, 0)
-    state.begin_request("world", build_cell_plan(_schedule()), chunk_tokens=4, retain={cell})
-    cache.allocate_version(("world", *cell))
+    state.begin_request("world", build_cell_plan(_schedule()), chunk_tokens=4, persist=True)
     if not active:
-        state.end_request("world")
-    keys = weakref.ref(cache.blocks.layers[0].keys)
-    values = weakref.ref(cache.blocks.layers[0].values)
+        state.finish_request("world")
+    keys = weakref.ref(cache.blocks.layer_storage(0).keys)
+    values = weakref.ref(cache.blocks.layer_storage(0).values)
     del cache, state
 
     runner.close_weight_runtime()
@@ -195,7 +189,6 @@ def test_unload_preserves_noisy_pool_for_transport_wait_retry(monkeypatch):
     cache = runner.noisy_kv_cache
     state = NoisyKVState(cache)
     state.begin_request("world", build_cell_plan(_schedule()), chunk_tokens=4)
-    cache.allocate_version(("world", 0, 1, 0))
 
     def fail_wait() -> None:
         raise RuntimeError("pending KV transfer")
@@ -208,7 +201,7 @@ def test_unload_preserves_noisy_pool_for_transport_wait_retry(monkeypatch):
     assert runner.noisy_kv_cache is cache
     assert runner.kv_cache_manager is cache.cache_manager
     assert cache.cache_manager.active_histories["world"] is state
-    assert cache.has_version(("world", 0, 1, 0))
+    assert "world" in cache.cache_manager.sequences
     runner.close_weight_runtime()
     assert runner.noisy_kv_cache is None
     assert runner.kv_cache_manager is None
@@ -240,77 +233,52 @@ def test_prior_handoff_runs_before_first_prepare():
     cache = _cache(history=1)
     kv = NoisyKVState(cache)
     order: list[str] = []
-    _OrderRecorder(kv, order=order, plan=plan, cache=cache).install()
+    _seed(cache, "world", replace(schedule, chunk_base=0))
+    _OrderRecorder(kv, order=order).install()
     ctx = ARDiffusionCellContext(
         spec=CellRunSpec(topology=CellTopology(step_replicas=2, layer_groups=1), rank=0),
         kv=kv,
     )
-    ctx.enqueue("world", plan, chunk_tokens=4, retain=clean_history_cells(schedule, num_blocks=1))
+    ctx.enqueue("world", plan, chunk_tokens=4, persist=True)
     adapter = _CountingAdapter()
     run_cell_pipeline(ctx=ctx, members={item.req: adapter for item in (*ctx.inflight, *ctx.pending)})
     assert order.index("prior") < order.index("prepare")
 
 
-def test_retain_window_structural_key_and_same_step_sink():
-    cache = _cache(history=4)
+def test_session_continuity_validated_before_reusing_table():
+    cache = _cache()
     state = NoisyKVState(cache)
-    same = _schedule(num_denoise_steps=2, step_replicas=2, ordering=Ordering.SAME_STEP, chunk_base=3)
-    keep = {(0, 2, 0), (3, 0, 0), (3, 1, 0)}
-    assert clean_history_cells(same, num_blocks=1) == keep
-    for cell in keep | {(2, 0, 0), (2, 1, 0), (3, 2, 0)}:
-        cache.allocate_version(("world", *cell))
-    state.end_request("world", retain=clean_history_cells(same, num_blocks=1))
-    assert all(cache.has_version(("world", *cell)) for cell in keep)
-    assert not cache.has_version(("world", 2, 0, 0))
-    assert not cache.has_version(("world", 2, 1, 0))
-    assert not cache.has_version(("world", 3, 2, 0))
+    first = _schedule(chunks=2)
+    _seed(cache, "world", first)
+    previous = cache.policy("world")
+    for schedule, error in [
+        (_schedule(chunk_base=2, num_denoise_steps=2), "structural_key"),
+        (_schedule(chunk_base=3), "expected chunk_base"),
+        (_schedule(chunk_base=1), "expected chunk_base"),
+    ]:
+        plan = build_cell_plan(schedule, prior_history=expected_prior_cells(schedule))
+        with pytest.raises(ValueError, match=error):
+            state.begin_request("world", plan, chunk_tokens=4)
+        assert cache.policy("world") is previous
+    cache.release_session("world")
+    with pytest.raises(ValueError, match="missing history"):
+        state.begin_request("world", plan, chunk_tokens=4)
 
-    first = _schedule()
-    cache.bind_session_structure("world", first.structural_key())
-    with pytest.raises(ValueError, match="structural_key mismatch"):
-        cache.bind_session_structure("world", _schedule(num_denoise_steps=2).structural_key())
-    state.release_session("world")
 
-
-def test_session_continuation_and_nonlocking_retain():
+def test_session_continuation_reuses_one_table_across_long_rollouts():
     cache = _cache(history=1)
     kv = NoisyKVState(cache)
-    ctx = ARDiffusionCellContext(
-        spec=CellRunSpec(topology=CellTopology(step_replicas=1, layer_groups=1), rank=0),
-        kv=kv,
-    )
-    first = _schedule(chunks=2)
-    cache.bind_session_structure("world", first.structural_key())
-    retain = clean_history_cells(first, num_blocks=1)
-    ctx.enqueue("world", build_cell_plan(first), chunk_tokens=4, retain=retain)
-    adapter = _CountingAdapter()
-    run_cell_pipeline(ctx=ctx, members={item.req: adapter for item in (*ctx.inflight, *ctx.pending)})
-    kv.end_request("world", retain=retain)
-    assert cache.has_version(("world", 1, 1, 0)) and not cache.has_version(("world", 0, 1, 0))
-
-    second = _schedule(chunk_base=2)
-    prior = expected_prior_cells(second)
-    assert prior == frozenset({(1, 1, 0)}) <= prior_history_in_pool(cache, "world", chunk_base=2)
-    retain2 = clean_history_cells(second, num_blocks=1)
-    assert prior.isdisjoint(retain2)
-    ctx.enqueue("world", build_cell_plan(second, prior_history=prior), chunk_tokens=4, retain=retain2)
-    adapter = _CountingAdapter()
-    run_cell_pipeline(ctx=ctx, members={item.req: adapter for item in (*ctx.inflight, *ctx.pending)})
-    kv.end_request("world", retain=retain2)
-    assert cache.has_version(("world", 2, 1, 0)) and not cache.has_version(("world", 1, 1, 0))
-
-    # Separate pool: world still holds one retained version after the half above.
-    wide_cache = _cache(history=6)
-    wide_kv = NoisyKVState(wide_cache)
-    wide = _schedule(chunks=6, kv_history_chunks=6, chunk_base=6)
-    for chunk in range(6):
-        wide_cache.allocate_version(("wide", chunk, 1, 0))
-    plan = build_cell_plan(wide, prior_history=expected_prior_cells(wide))
-    keep = clean_history_cells(wide, num_blocks=1)
-    wide_kv.begin_request("wide", plan, chunk_tokens=4, retain=keep)
-    assert expected_prior_cells(wide).isdisjoint(keep)
-    assert all(not wide_kv._is_retained("wide", cell) for cell in expected_prior_cells(wide))
-    assert all(wide_kv._is_retained("wide", cell) for cell in keep)
+    ctx = ARDiffusionCellContext(spec=CellRunSpec(topology=CellTopology(1, 1), rank=0), kv=kv)
+    tables = []
+    for base in (0, 6, 12):
+        schedule = _schedule(chunks=6, chunk_base=base)
+        plan = build_cell_plan(schedule, prior_history=expected_prior_cells(schedule))
+        ctx.enqueue("world", plan, chunk_tokens=4, persist=True)
+        run_cell_pipeline(ctx=ctx, members={"world": _CountingAdapter()})
+        tables.append(cache.policy("world").block_ids)
+        assert not cache.cache_manager.active_histories
+    assert len(tables[0]) == 2
+    assert tables[0] == tables[1] == tables[2]
 
 
 def test_runner_lifecycle_and_batch_isolation(monkeypatch):
@@ -341,19 +309,17 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
 
     runner = _bare_noisy_runner()
     key = _schedule().structural_key()
-    runner.noisy_kv_cache.allocate_version(("world", 1, 1, 0))
-    runner.noisy_kv_cache.bind_session_structure("world", key)
+    _seed(runner.noisy_kv_cache, "world")
     runner.reset_session("world")
-    assert not runner.noisy_kv_cache.has_version(("world", 1, 1, 0))
-    runner.noisy_kv_cache.allocate_version(("world", 2, 1, 0))
+    assert "world" not in runner.noisy_kv_cache.cache_manager.sequences
+    _seed(runner.noisy_kv_cache, "world")
     runner.close_session("world")
-    assert not runner.noisy_kv_cache.has_version(("world", 2, 1, 0))
+    assert "world" not in runner.noisy_kv_cache.cache_manager.sequences
 
     # Batch failure for B/C must not wipe retained session A.
     runner = _bare_noisy_runner()
     cache = runner.noisy_kv_cache
-    cache.allocate_version(("session-a", 0, 1, 0))
-    cache.bind_session_structure("session-a", key)
+    _seed(cache, "session-a")
 
     monkeypatch.setattr(dmr.DiffusionModelRunner, "execute_model_batch", _raise_chunk_base)
     with pytest.raises(ValueError, match="chunk_base"):
@@ -366,16 +332,14 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
             ),
             od_config=SimpleNamespace(),
         )
-    assert cache.has_version(("session-a", 0, 1, 0))
-    assert "session-a" in cache._session_structural_keys
-    assert not cache.has_version(("session-b", 0, 1, 0))
-    assert frozenset({(0, 1, 0)}) <= prior_history_in_pool(cache, "session-a", chunk_base=1)
+    assert "session-a" in cache.cache_manager.sequences
+    assert cache.policy("session-a").schedule.structural_key() == key
+    assert "session-b" not in cache.cache_manager.sequences
 
     # Batch shares single-request lifecycle: reset clears before bind; close releases after.
     runner = _bare_noisy_runner()
     cache = runner.noisy_kv_cache
-    cache.allocate_version(("world", 1, 1, 0))
-    cache.bind_session_structure("world", key)
+    _seed(cache, "world")
     monkeypatch.setattr(
         dmr.DiffusionModelRunner,
         "execute_model_batch",
@@ -389,10 +353,9 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
         ),
         od_config=SimpleNamespace(),
     ).ok
-    assert not cache.has_version(("world", 1, 1, 0))
+    assert "world" not in cache.cache_manager.sequences
 
-    cache.allocate_version(("world", 2, 1, 0))
-    cache.bind_session_structure("world", key)
+    _seed(cache, "world")
     assert runner.execute_model_batch(
         SimpleNamespace(
             scheduled_new_reqs=[
@@ -401,7 +364,7 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
         ),
         od_config=SimpleNamespace(),
     ).ok
-    assert cache.has_version(("world", 2, 1, 0))
+    assert "world" in cache.cache_manager.sequences
     assert runner.execute_model_batch(
         SimpleNamespace(
             scheduled_new_reqs=[
@@ -410,15 +373,14 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
         ),
         od_config=SimpleNamespace(),
     ).ok
-    assert not cache.has_version(("world", 2, 1, 0))
+    assert "world" not in cache.cache_manager.sequences
 
     # Same-session co-batch must fail before any reset wipes history for R1.
     # No stub on ``_prepare_noisy_kv_lifecycles``: if the guard ran after reset,
     # the pool key and structural binding below would already be gone.
     runner = _bare_noisy_runner()
     cache = runner.noisy_kv_cache
-    cache.allocate_version(("world", 10, 1, 0))
-    cache.bind_session_structure("world", key)
+    _seed(cache, "world")
     with pytest.raises(ValueError, match="same session"):
         runner.execute_model_batch(
             SimpleNamespace(
@@ -429,5 +391,5 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
             ),
             od_config=SimpleNamespace(),
         )
-    assert cache.has_version(("world", 10, 1, 0))
-    assert "world" in cache._session_structural_keys
+    assert "world" in cache.cache_manager.sequences
+    assert cache.policy("world").schedule.structural_key() == key

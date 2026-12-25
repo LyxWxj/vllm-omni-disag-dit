@@ -39,7 +39,6 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     build_cell_plan,
     cfg_step_replicas,
     expected_prior_cells,
-    rank_of_block,
 )
 from vllm_omni.diffusion.media import (
     DiffusionMediaOutput,
@@ -64,7 +63,6 @@ from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
     ARDiffusionNoisyKVSpec,
     NoisyKVState,
-    clean_history_cells,
 )
 from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
 
@@ -286,13 +284,6 @@ class CausVidWanPipeline(nn.Module):
 
     def ar_diffusion_noisy_kv_spec(self) -> ARDiffusionNoisyKVSpec:
         local_layers = max(1, self.transformer.local_num_layers)
-        # The diagonal orderings retain one version per chunk (the clean KV), so the
-        # window size is also the version count. Same-Step keeps one version per
-        # denoise step plus chunk 0's clean sink, so the retained set is wider and
-        # the shared pool has to be sized for it at load time.
-        versions_per_chunk = 1
-        if self.step_replicas > 1 and self.step_replicas == self._default_denoise:
-            versions_per_chunk = self._default_denoise + 1
         return ARDiffusionNoisyKVSpec(
             num_layers=local_layers,
             num_kv_heads=self.transformer.num_heads,
@@ -300,7 +291,6 @@ class CausVidWanPipeline(nn.Module):
             block_size=self.block_size,
             max_chunk_tokens=self.max_chunk_tokens,
             max_history_chunks=max(1, self.max_history_chunks),
-            max_history_versions=max(1, max(1, self.max_history_chunks) * versions_per_chunk),
         )
 
     @contextmanager
@@ -633,23 +623,6 @@ class CausVidWanPipeline(nn.Module):
             raise ValueError("CausVidWan path requires a non-empty request_id or session_id")
         persist = binding.persist
         plan, extra, denoise = self._plan_for(req, chunk_base=binding.chunk_base, same_step_session=persist)
-        schedule = plan.schedule
-        if persist:
-            ctx.kv.cache.bind_session_structure(kv_id, schedule.structural_key())
-            # Fail-closed only for cells this rank owns; remotes arrive via prep handoff.
-            logical = expected_prior_cells(schedule)
-            missing_owned = [
-                cell
-                for cell in logical
-                if rank_of_block(cell[1], cell[2], schedule) == pp_rank
-                and not ctx.kv.cache.has_version((kv_id, cell[0], cell[1], cell[2]))
-            ]
-            if missing_owned:
-                raise ValueError(
-                    f"session continuation chunk_base={binding.chunk_base} for {kv_id!r} missing owned "
-                    f"prior cells {sorted(missing_owned)!r} on rank {pp_rank}; "
-                    "restart with chunk_base=0 or fix retain/release"
-                )
         shape = tuple(int(x) for x in (extra.get("latent_shape") or _DEFAULT_LATENT_SHAPE))
         if len(shape) != 5 or shape[0] != 1 or any(dim <= 0 for dim in shape):
             raise ValueError(f"latent_shape must be positive 1,C,T,H,W; got {shape}")
@@ -663,11 +636,7 @@ class CausVidWanPipeline(nn.Module):
                 f"latent_shape token count {chunk_tokens} does not match preallocated NoisyKV "
                 f"max_chunk_tokens={spec.max_chunk_tokens}"
             )
-        num_blocks = int(schedule.num_blocks)
-        # Protect only the post-request keep set. Prior sources still needed mid-request
-        # are covered by plan last-use and are reclaimed after their last consume.
-        retain = clean_history_cells(schedule, num_blocks=num_blocks) if persist else set()
-        ctx.enqueue(kv_id, plan, chunk_tokens=chunk_tokens, retain=retain)
+        ctx.enqueue(kv_id, plan, chunk_tokens=chunk_tokens, persist=persist)
 
         prompt = self._prompt_text(req.prompt)
         prompt_embeds = self._encode_prompt(prompt, device, dtype)

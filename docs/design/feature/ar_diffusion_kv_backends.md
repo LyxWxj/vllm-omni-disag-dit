@@ -14,13 +14,13 @@ become history. Publication does not mean device or transfer completion.
 | Backend | Logical unit | Task | Model-facing view |
 | --- | --- | --- | --- |
 | Legacy chunk/window | One chunk's computation | `PagedKVTask(branch, seq_len, commit_current)` | Paged layer contexts, lowering to `ARDiffusionPagedLayerInputs` |
-| Noisy versioned | One Cell/block computation | Owner and `(chunk, step, block)` | Noisy layer contexts, lowering to the same attention inputs |
+| Noisy ring | One Cell/block computation | Owner and cell coordinates | Noisy layer contexts over the shared block table |
 
 `ARDiffusionKVState` and `NoisyKVState` implement the backend contract.
 Existing legacy `get_kv_caches` and `commit_paged_context` enter through
 `prepare` and `publish`; the Cell executor uses the same operations. Tasks
 retain their backend-specific coordinates: a Cell is not made into a token
-range, and a legacy chunk is not forced to produce a version at every step.
+range, and a legacy chunk is not forced to produce a Cell at every step.
 The existing exact-token segmented interface remains separate; it is not
 silently converted into a paged attention view.
 
@@ -30,7 +30,7 @@ request cache. Each layer exposes K and V pages as
 available when their strides permit a zero-copy reshape. Native diffusion
 caches retain their backend-selected tensor layout and expose strided K/V
 views over the same allocation. Chunk-window and NoisyKV lifecycle policies
-continue to own their distinct block-table and version-slot mappings.
+select logical block IDs from the same native block table.
 `DiffusionKVBlockStorage.slot_views` supplies the flat views for AR and NoisyKV
 writers. Native views use the backend's resolved layout.
 
@@ -57,16 +57,15 @@ as `kv_cache_manager`.
 | MoT prompt and CFG rows | `reserve_request` atomically reserves native vLLM sequence blocks | `publish_request` publishes stable prefixes and `DiffusionKVMetadata` describes worker rows |
 | AR frame window and sink | `NativeSequenceKVPolicy` binds the native sequence allocator to the shared manager | `ChunkWindowManager` selects retained frames and compacts storage coordinates |
 | AR immutable segments | `NativeSequenceKVPolicy` binds the native sequence allocator to the shared manager | `ARDiffusionSegmentedKVState` publishes complete segments and selects retained handles |
-| NoisyKV versions | `DiffusionKVSlotPolicy.allocate` allocates fixed slots in the configured block-ID range | `NoisyKVState` selects versions by chunk, denoise step, layer, completion and last use |
+| NoisyKV ring | Native sequence policy allocates one fixed block table per session | Noisy policy maps cells to sink, ring, and Plane coordinates |
 
-Window and segment branches allocate from the native vLLM block pool. NoisyKV
-uses layer-local fixed-capacity slots, with each slot covering contiguous block
-IDs in its `KVCacheConfig` and contiguous storage in `DiffusionKVBlockStorage`.
-Allocation and release go directly through the manager's policy primitives.
-`DiffusionKVBlockCache` resolves the manager's block tables into tensor views.
-Its `owner_span` and `copy_into`
-operations provide zero-copy K/V views for NoisyKV transport while AR-Diffusion
-uses the same block tables and flat layer views.
+All paths allocate from the native vLLM block pool. NoisyKV gives each
+session one table containing the recent chunk ring and an optional clean sink.
+The table is shared by every local layer and Plane. Plane storage is physically
+separate, while logical block IDs and lifetime are shared. Attention expands a
+chunk block into the smaller pages required by its kernel. NoisyKV overwrites a
+ring entry only when the schedule has moved beyond that entry and transport has
+retired.
 
 `get_or_create_history` registers and orders retained owners. The runner's
 `_sessions` and the Noisy cache's `_active_states` expose the manager's existing
@@ -111,7 +110,7 @@ One execution can contain many denoising forwards or Cell ticks.
 3. Each Worker checks rank, request IDs and generation. Window and segment
    writers consume ordered page IDs. A page may be reused within the
    invocation only after its reference count reaches zero. NoisyKV writers
-   and transfer receivers bind the exact layer-local slot for each version.
+   and transfer receivers bind the exact layer-local block for each Cell.
    Missing or exhausted grants fail the execution.
 4. A completion RPC collects generation, execution status and resident IDs.
    The Scheduler releases unused capacity after validating all reports.
@@ -125,12 +124,7 @@ Segmented models use the declared retained and pending bounds. These are
 peak reservations. Existing pages of the selected session or its LRU victim
 count toward that peak. Scratch and cross-attention buffers stay Worker-local.
 
-For NoisyKV the Scheduler builds each distinct Cell plan once per invocation
-and walks local writes, prior handoffs, remote receives and last uses for
-each rank. Concurrent batch members receive disjoint slots. The Worker
-continues to enforce publication, transfer completion and retention.
-The two control RPCs exchange metadata, while KV tensors stay in rank-local
-pools or travel through the existing pipeline transport.
+For NoisyKV the Scheduler computes each request table size and reserves block IDs before dispatch. Concurrent batch members receive disjoint tables. The Worker maps Cells to ring blocks and Planes, publishes writes, completes transfers, and keeps persistent tables for continuation. The two control RPCs exchange grants and completion metadata. KV tensors stay in rank-local Plane storage or travel through the existing pipeline transport.
 
 ## History lifecycle
 
@@ -140,23 +134,17 @@ history lifetime:
 - `finish_request(owner)` retires temporary invocation state, retaining the
   model's selected history.
 - `release_history(owner)` returns retained storage after computation has
-  retired. Session reset/close, eviction and fail-closed cleanup use this
+  retired. Session reset/close, ring reuse and fail-closed cleanup use this
   boundary. Legacy owners may be branch adapters; the session-facing state
   and Noisy backend also accept the service Session namespace.
 
 Noisy retention and active-owner accounting belong to the shared cache, not
 a temporary invocation bridge. A new request can bind retained history through
 a new matching plan. Two active invocations cannot own the same namespace.
-A plan's last-use table is necessary but not sufficient for reclamation:
-computation must have completed, communication must no longer use the storage,
-no planned consumer may need it, and history policy must no longer retain it.
+A block table can be released after computation and communication complete. A persistent session keeps its table until reset or close. A ring entry can be overwritten after the plan no longer reads it.
 Failed transfer waits leave storage and pending work intact for cleanup retry.
 
-Clean-history policies retain clean outputs. Same-Step retains the window's
-step-specific versions plus the absolute chunk-zero clean sink. A persistent
-single-chunk bootstrap produces the sink for later requests; an ephemeral
-single-chunk request preserves its no-sink execution. Initialization budgets
-account for retained versions separately from history chunk count.
+Clean-history policies retain block tables. Same-Step uses one Plane per denoise step when configured and copies the clean sink into every Plane. A persistent single-chunk bootstrap produces the sink for later requests. Initialization budgets include every Plane.
 
 Service Session lifecycle is reused, not reimplemented here. `kv_request_binding`
 resolves typed ticks before legacy extra arguments, providing the same owner,
@@ -213,7 +201,7 @@ transfer-wait retries, chunk boundaries, member row mapping, CausVid batch
 equivalence and failure isolation, and StagePool affinity.
 Manager regressions also cover MoT prefix publication through the common
 lifecycle, AR runner allocation routing, partial CFG-branch initialization
-rollback, window and segment history release, layer-local version-slot reuse,
+rollback, window and segment history release, shared block-table and Plane reuse,
 and retryable NoisyKV release through the shared manager.
 CPU tests do not validate distributed NCCL ordering, real model quality,
 throughput or long-running stability.

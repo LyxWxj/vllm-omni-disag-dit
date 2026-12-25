@@ -75,7 +75,7 @@ share a layer-local K/V block representation. The canonical page view is
 physical cache tensor and adopt strided K/V views over it. AR-Diffusion and
 NoisyKV use separate K and V pools. Their slot-write path may retain flat
 token-slot views when `Tensor.view` can preserve the allocation without
-copying. Their page-window and version-slot mappings remain backend-owned.
+copying. Their page-window and ring/Plane mappings remain policy-owned.
 
 ```mermaid
 flowchart LR
@@ -111,7 +111,7 @@ policy member functions bound to its native `KVCacheManager`. Its MoT
 instance runs in the Scheduler, groups and atomically allocates the internal
 sequences for one request, then publishes `DiffusionKVMetadata` over the
 Worker-owned physical pool. AR-Diffusion uses the same manager to reserve
-rank-local pages and version slots in the Scheduler. Worker-local instances
+rank-local native blocks in the Scheduler. Worker-local instances
 bind the granted IDs to window, segment and NoisyKV attention views. The
 [AR KV backend contract](ar_diffusion_kv_backends.md#scheduler-block-grants)
 describes the request and completion messages.

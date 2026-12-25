@@ -1,22 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Noisy PP versioned KV: (req, chunk, step, block) cells, last-use eviction, column P2P."""
+"""Noisy PP attention and transport over shared, chunk-sized sequence blocks."""
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, KeysView, Sequence
-from contextlib import nullcontext
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.distributed as dist
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
 from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockCache
-from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
-from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVSlotPolicy, VersionKey
+from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import (
     PRIOR_HANDOFF_SLOT,
     Cell,
@@ -29,14 +25,12 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     union_wait_ready,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionRequestAdapter, build_diffusion_kv_manager
+from vllm_omni.experimental.ar_diffusion.kv_cache.paged import ChunkWindowSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedLayerInputs,
     _layer_idx_tensor,
 )
-
-
-def _version_key(req: str, version: Cell) -> VersionKey:
-    return (req, version[0], version[1], version[2])
 
 
 @dataclass(frozen=True)
@@ -47,27 +41,18 @@ class ARDiffusionNoisyKVSpec:
     block_size: int
     max_chunk_tokens: int
     max_history_chunks: int
-    # Versions per chunk a session keeps across requests: one for the diagonal
-    # orderings (the clean KV of each chunk), one per denoise step plus the
-    # chunk-0 sink for Same-Step, whose consumer reads the version matching its
-    # own step. Defaults to the diagonal case.
-    max_history_versions: int | None = None
-
-    @property
-    def history_versions(self) -> int:
-        """Retained versions per layer one rank may hold at once."""
-        return int(self.max_history_versions or self.max_history_chunks)
+    num_planes: int = 1
 
     def __post_init__(self) -> None:
-        if self.max_history_versions is not None and self.max_history_versions <= 0:
-            raise ValueError(f"max_history_versions must be positive, got {self.max_history_versions}")
+        if self.max_history_chunks < 0:
+            raise ValueError("max_history_chunks must be non-negative")
         for name in (
             "num_layers",
             "num_kv_heads",
             "head_size",
             "block_size",
             "max_chunk_tokens",
-            "max_history_chunks",
+            "num_planes",
         ):
             value = getattr(self, name)
             if value <= 0:
@@ -123,24 +108,12 @@ class NoisyLayerContext:
         return self._inputs
 
 
-def _payload_bytes(payload: dict[str, torch.Tensor]) -> int:
-    return sum(tensor.numel() * tensor.element_size() for key, tensor in payload.items() if key in ("k", "v"))
-
-
-def _wait_handles(handles: list[Any] | None) -> None:
-    for handle in handles or ():
-        if handle is not None:
-            handle.wait()
-
-
-def kv_comm_stream_enabled() -> bool:
-    """Dedicated CUDA stream + deferred send wait (disabled; default transport only)."""
-    return False
-
-
-def kv_use_tensor_dict() -> bool:
-    """Legacy Gloo-metadata KV path (disabled; hot path only)."""
-    return False
+def _wait_handles(handles: list[Any]) -> None:
+    # A coalesced batch may share one work list across multiple receives.
+    # Retire successful waits once, keeping unfinished work for cleanup retry.
+    while handles:
+        handles[-1].wait()
+        handles.pop()
 
 
 def _pg_for_tensor(pp_group: Any, tensor: torch.Tensor) -> Any:
@@ -154,35 +127,10 @@ def _global_rank(pp_group: Any, group_rank: int) -> int:
 class NoisyKVTransport:
     def __init__(self, cache: NoisyKVCache) -> None:
         self.cache = cache
-        self._pending_recv: dict[VersionKey, tuple[list[Any], dict[str, torch.Tensor] | None, int]] = {}
+        self._pending_recv: dict[tuple[str, Cell], tuple[list[Any], int]] = {}
         self._send_handles: list[Any] = []
-        self._send_keepalives: list[torch.Tensor] = []
-        self._comm_stream: torch.cuda.Stream | None = None
         self.bytes_sent = 0
         self.bytes_received = 0
-
-    def _tensor_dict(self, key: VersionKey, num_blocks: int) -> dict[str, torch.Tensor]:
-        k, v = self.cache.version_views(key, num_blocks)
-        return {
-            "k": k.contiguous(),
-            "v": v.contiguous(),
-            "layer": torch.tensor([self.cache.cache_manager.owner_layer(key)], dtype=torch.int32),
-        }
-
-    def _copy_into(self, key: VersionKey, payload: dict[str, torch.Tensor]) -> None:
-        layer = int(payload["layer"].reshape(-1)[0].item()) if "layer" in payload else None
-        self.cache.blocks.copy_into(key, payload["k"], payload["v"], layer_idx=layer)
-
-    @property
-    def uses_comm_stream(self) -> bool:
-        return kv_comm_stream_enabled() and not kv_use_tensor_dict()
-
-    def _ensure_comm_stream(self) -> torch.cuda.Stream | None:
-        if not self.uses_comm_stream or self.cache.device.type != "cuda":
-            return None
-        if self._comm_stream is None:
-            self._comm_stream = torch.cuda.Stream(device=self.cache.device)
-        return self._comm_stream
 
     def exchange(
         self,
@@ -190,175 +138,83 @@ class NoisyKVTransport:
         *,
         rank: int,
         pp_group: Any | None,
-        chunk_tokens_by_request: dict[str, int],
-    ) -> list[Any]:
-        """Post transfers. Returns send handles, or ``[]`` when deferred to ``wait_sends``."""
-        self._send_handles = []
-        self._send_keepalives = []
-        if pp_group is None or getattr(pp_group, "world_size", 1) <= 1:
-            return []
-        if kv_use_tensor_dict():
-            return self._exchange_tensor_dict(
-                transfers, rank=rank, pp_group=pp_group, chunk_tokens_by_request=chunk_tokens_by_request
-            )
-        defer = self.uses_comm_stream
-        self._exchange_fixed_nccl(
-            transfers,
-            rank=rank,
-            pp_group=pp_group,
-            chunk_tokens_by_request=chunk_tokens_by_request,
-            use_stream=defer,
-        )
-        if defer:
-            return []
-        # Caller owns waiting these handles (cell_executor / tests). Clear so
-        # wait_sends/end_request do not wait again — gloo double-wait hangs.
-        handles = list(self._send_handles)
-        self._send_handles = []
-        return handles
-
-    def _exchange_tensor_dict(
-        self,
-        transfers: tuple[RequestKVTransfer, ...],
-        *,
-        rank: int,
-        pp_group: Any,
-        chunk_tokens_by_request: dict[str, int],
-    ) -> list[Any]:
-        n_send = n_recv = 0
-        for xfer in transfers:
-            key = _version_key(xfer.req, xfer.version)
-            if xfer.src == rank:
-                num_blocks = chunk_tokens_by_request[xfer.req] // self.cache.spec.block_size
-                payload = self._tensor_dict(key, num_blocks)
-                self.bytes_sent += _payload_bytes(payload)
-                self._send_handles.extend(pp_group.isend_tensor_dict(payload, dst=xfer.dst))
-                n_send += 1
-            elif xfer.dst == rank:
-                self.cache.allocate_version(key)
-                payload, recv_handles, _ = pp_group.irecv_tensor_dict(src=xfer.src)
-                nbytes = _payload_bytes(payload)
-                merged = list(self._pending_recv.get(key, ([], None, 0))[0] or [])
-                merged.extend(recv_handles)
-                self._pending_recv[key] = (merged, payload, nbytes)
-                n_recv += 1
-        handles = list(self._send_handles)
-        self._send_handles = []
-        return handles
-
-    def _exchange_fixed_nccl(
-        self,
-        transfers: tuple[RequestKVTransfer, ...],
-        *,
-        rank: int,
-        pp_group: Any,
-        chunk_tokens_by_request: dict[str, int],
-        use_stream: bool,
     ) -> None:
-        """Fixed-shape K/V P2P via one ``batch_isend_irecv``."""
-        stream = self._ensure_comm_stream() if use_stream else None
-        n_send = n_recv = 0
-        if stream is not None:
-            stream.wait_stream(torch.cuda.current_stream(self.cache.device))
-
+        """Post P2P on chunk views after this tick's attention has read history."""
+        if pp_group is None or getattr(pp_group, "world_size", 1) <= 1:
+            return
+        self.wait_sends()
         ops: list[dist.P2POp] = []
-        send_kept: list[torch.Tensor] = []
-        recv_jobs: list[tuple[VersionKey, dict[str, torch.Tensor] | None, int]] = []
-
+        receives = []
+        sends = []
         for xfer in transfers:
-            key = _version_key(xfer.req, xfer.version)
-            num_blocks = chunk_tokens_by_request[xfer.req] // self.cache.spec.block_size
+            if rank not in (xfer.src, xfer.dst):
+                continue
+            key = (xfer.req, xfer.version)
+            views = self.cache.chunk_views(*key)
+            nbytes = sum(t.numel() * t.element_size() for t in views)
             if xfer.src == rank:
-                k_view, v_view = self.cache.version_views(key, num_blocks)
-                k = k_view if k_view.is_contiguous() else k_view.contiguous()
-                v = v_view if v_view.is_contiguous() else v_view.contiguous()
-                nbytes = k.numel() * k.element_size() + v.numel() * v.element_size()
+                op, peer = dist.isend, xfer.dst
+                sends.append(len(ops))
                 self.bytes_sent += nbytes
-                dst_global = _global_rank(pp_group, xfer.dst)
-                for tensor in (k, v):
-                    group = _pg_for_tensor(pp_group, tensor)
-                    ops.append(dist.P2POp(dist.isend, tensor, dst_global, group))
-                    if tensor.is_cuda:
-                        tensor.record_stream(stream or torch.cuda.current_stream(tensor.device))
-                    send_kept.append(tensor)
-                n_send += 1
-            elif xfer.dst == rank:
-                self.cache.allocate_version(key)
-                k_view, v_view = self.cache.version_views(key, num_blocks)
-                if k_view.is_contiguous() and v_view.is_contiguous():
-                    k_buf, v_buf = k_view, v_view
-                    staging: dict[str, torch.Tensor] | None = None
-                else:
-                    k_buf, v_buf = k_view.contiguous(), v_view.contiguous()
-                    staging = {
-                        "k": k_buf,
-                        "v": v_buf,
-                        "layer": torch.tensor([self.cache.cache_manager.owner_layer(key)], dtype=torch.int32),
-                    }
-                nbytes = k_buf.numel() * k_buf.element_size() + v_buf.numel() * v_buf.element_size()
-                src_global = _global_rank(pp_group, xfer.src)
-                for tensor in (k_buf, v_buf):
-                    group = _pg_for_tensor(pp_group, tensor)
-                    ops.append(dist.P2POp(dist.irecv, tensor, src_global, group))
-                    if tensor.is_cuda and stream is not None:
-                        tensor.record_stream(stream)
-                recv_jobs.append((key, staging, nbytes))
-                n_recv += 1
-
-        ctx = torch.cuda.stream(stream) if stream is not None else nullcontext()
-        with ctx:
-            works = list(dist.batch_isend_irecv(ops)) if ops else []
-        if n_send:
-            self._send_handles.extend(works)
-            self._send_keepalives.extend(send_kept)
-        for key, staging, nbytes in recv_jobs:
-            merged = list(self._pending_recv.get(key, ([], None, 0))[0] or [])
-            if not merged:
-                merged = list(works)
             else:
-                merged.extend(works)
-            self._pending_recv[key] = (merged, staging, nbytes)
+                op, peer = dist.irecv, xfer.src
+                receives.append((key, len(ops), nbytes))
+            for tensor in views:
+                ops.append(dist.P2POp(op, tensor, _global_rank(pp_group, peer), _pg_for_tensor(pp_group, tensor)))
+
+        works = list(dist.batch_isend_irecv(ops)) if ops else []
+        # Gloo returns one work per op. NCCL can coalesce the entire batch.
+        coalesced = len(works) != len(ops)
+        for key, index, nbytes in receives:
+            self._pending_recv[key] = (works if coalesced else works[index : index + 2], nbytes)
+        if sends:
+            self._send_handles = works if coalesced else [work for index in sends for work in works[index : index + 2]]
 
     def wait_sends(self) -> None:
-        """Host-wait deferred outbound KV (comm-stream mode)."""
-        if self._send_handles:
-            _wait_handles(self._send_handles)
-        self._send_handles = []
-        self._send_keepalives = []
+        _wait_handles(self._send_handles)
 
-    def await_ready(self, wanted: frozenset[VersionKey]) -> int:
-        if not self._pending_recv:
-            return 0
-        ready = [key for key in self._pending_recv if key in wanted]
-        for key in ready:
-            handles, payload, nbytes = self._pending_recv.pop(key)
+    def await_ready(self, wanted: frozenset[tuple[str, Cell]]) -> int:
+        for key in wanted.intersection(self._pending_recv):
+            handles, nbytes = self._pending_recv[key]
             _wait_handles(handles)
+            self.cache.publish_sink(*key)
             self.bytes_received += nbytes
-            if payload is not None:
-                self._copy_into(key, payload)
-            if self._comm_stream is not None and self.cache.device.type == "cuda":
-                torch.cuda.current_stream(self.cache.device).wait_stream(self._comm_stream)
+            del self._pending_recv[key]
         return len(self._pending_recv)
 
-    def drain_all(self) -> None:
+    def drain(self, owner: str | None = None) -> None:
         self.wait_sends()
-        for key in list(self._pending_recv):
-            handles, payload, nbytes = self._pending_recv.pop(key)
-            _wait_handles(handles)
-            self.bytes_received += nbytes
-            if payload is not None:
-                self._copy_into(key, payload)
-        if self._comm_stream is not None and self.cache.device.type == "cuda":
-            torch.cuda.current_stream(self.cache.device).wait_stream(self._comm_stream)
+        self.await_ready(frozenset(key for key in self._pending_recv if owner is None or key[0] == owner))
 
-    def discard(self, key: VersionKey) -> None:
-        pending = self._pending_recv.get(key)
-        if pending is not None:
-            handles, payload, nbytes = pending
-            _wait_handles(handles)
-            self._pending_recv.pop(key)
-            self.bytes_received += nbytes
-            del payload
+
+@dataclass(frozen=True)
+class NoisyKVPolicy:
+    """Resolve Cell dependencies into a fixed ring shared across all local layers."""
+
+    schedule: CellSchedule
+    chunk_tokens: int
+    block_ids: tuple[int, ...]
+
+    @staticmethod
+    def required_blocks(schedule: CellSchedule) -> int:
+        return schedule.kv_history_chunks + 1 + int(schedule.same_step_has_sink)
+
+    def is_sink(self, cell: Cell) -> bool:
+        return self.schedule.same_step_has_sink and cell[:2] == (0, self.schedule.num_denoise_steps)
+
+    def block_id(self, cell: Cell) -> int:
+        if self.is_sink(cell):
+            return self.block_ids[-1]
+        return self.block_ids[cell[0] % (self.schedule.kv_history_chunks + 1)]
+
+    def plane(self, cell: Cell, num_planes: int) -> int:
+        if self.schedule.ordering is Ordering.SAME_STEP and not self.is_sink(cell):
+            return cell[1] % num_planes
+        return 0
+
+
+class NoisyKVSequence(ARDiffusionRequestAdapter):
+    policy: NoisyKVPolicy
 
 
 class NoisyKVCache:
@@ -368,199 +224,89 @@ class NoisyKVCache:
         *,
         dtype: torch.dtype,
         device: torch.device,
-        layer_groups: int,
         max_batch_size: int,
-        step_replicas: int = 1,
         gpu_memory_fraction: float = 1.0,
         available_bytes: int | None = None,
         layer_offset: int = 0,
-        blocks_per_rank: int = 1,
     ) -> None:
-        if not 0.0 < float(gpu_memory_fraction) <= 1.0:
+        if not 0.0 < gpu_memory_fraction <= 1.0:
             raise ValueError(f"gpu_memory_fraction must be in (0, 1], got {gpu_memory_fraction}")
         self.spec = spec
-        self.layer_groups = layer_groups
         self.max_batch_size = max(1, max_batch_size)
-        self.blocks_per_rank = max(1, blocks_per_rank)
-        chunk_blocks = spec.max_chunk_tokens // spec.block_size
-        # Capacity is per layer. Same-Step needs at most H+2 resident versions:
-        # one fixed clean sink, up to H recent chunks, and the current write;
-        # chunk 0 is deduplicated while inside the recent window. The G/step
-        # margins below also cover pipeline overlap and transfers.
-        per_req = max(spec.max_history_chunks + 2 + layer_groups, spec.max_history_chunks + step_replicas)
-        per_req = max(per_req, spec.history_versions + 2 + layer_groups, spec.history_versions + step_replicas)
-        desired = self.max_batch_size * per_req
-        bytes_per_version = (
-            2
-            * chunk_blocks
-            * spec.block_size
-            * spec.num_kv_heads
-            * spec.head_size
-            * torch.empty((), dtype=dtype).element_size()
-        )
-        bytes_all_layers = bytes_per_version * max(1, spec.num_layers)
-        if available_bytes is not None:
-            budget = int(available_bytes * float(gpu_memory_fraction))
-            if bytes_all_layers <= 0:
-                raise RuntimeError("invalid NoisyKV geometry: bytes_all_layers <= 0")
-            max_by_budget = budget // bytes_all_layers
-            if max_by_budget < 1:
-                raise RuntimeError(
-                    f"NoisyKV budget too small for one per-layer version slot: "
-                    f"budget={budget} bytes_all_layers={bytes_all_layers}"
-                )
-            if max_by_budget < desired:
-                raise RuntimeError(
-                    f"NoisyKV budget fits {max_by_budget} versions but configured schedule requires {desired}: "
-                    f"budget={budget} required_bytes={desired * bytes_all_layers}"
-                )
-        self.capacity = desired
+        self.layer_offset = layer_offset
         self.device = torch.device(device)
-        self.slot_policy = DiffusionKVSlotPolicy(
-            capacity=self.capacity,
+        # One write, H history chunks and room for an optional fixed clean sink.
+        # vLLM reserves one additional null block for the entire rank.
+        self.capacity = self.max_batch_size * (spec.max_history_chunks + 2)
+        layout = DiffusionKVBlockLayout(
+            num_planes=spec.num_planes,
             num_layers=spec.num_layers,
-            blocks_per_slot=chunk_blocks,
-            block_size=spec.block_size,
-            layer_offset=layer_offset,
+            num_blocks=self.capacity + 1,
+            tokens_per_block=spec.max_chunk_tokens,
+            num_heads=spec.num_kv_heads,
+            head_dim=spec.head_size,
         )
-        cache_spec = AttentionSpec(
-            block_size=spec.block_size,
+        self.reserved_bytes = layout.nbytes(dtype.itemsize)
+        if available_bytes is not None and self.reserved_bytes > (budget := int(available_bytes * gpu_memory_fraction)):
+            raise RuntimeError(f"NoisyKV budget too small: budget={budget} required_bytes={self.reserved_bytes}")
+        # A native block spans one complete chunk. Only the attention view
+        # subdivides it into smaller pages, even after a fragmented grant.
+        window = spec.max_history_chunks + 2
+        cache_spec = ChunkWindowSpec(
+            block_size=spec.max_chunk_tokens,
+            chunk_size=spec.max_chunk_tokens,
+            window_chunks=window,
+            sliding_window=window * spec.max_chunk_tokens,
             num_kv_heads=spec.num_kv_heads,
             head_size=spec.head_size,
             dtype=dtype,
         )
-        layer_configs = {
-            f"noisy_layer_{layer_idx}": FullAttentionManager.layer_config(cache_spec)
-            for layer_idx in range(spec.num_layers)
-        }
-        kv_cache_config = KVCacheConfig(
-            num_blocks=self.capacity * chunk_blocks,
-            kv_cache_tensors=[],
-            kv_cache_groups=[KVCacheGroup.from_layers(layer_configs)],
+        layer_names = [f"noisy_layer_{i}" for i in range(spec.num_layers)]
+        self.cache_manager = build_diffusion_kv_manager(
+            cache_spec, layer_names, layout.num_blocks, cache_spec.sliding_window
         )
-        self.cache_manager = DiffusionKVCacheManager(
-            kv_cache_config,
-            allocation_policy=self.slot_policy,
-            max_model_len=spec.max_chunk_tokens,
-            scheduler_block_size=spec.block_size,
-            hash_block_size=spec.block_size,
-        )
-        self.blocks = DiffusionKVBlockCache(self.cache_manager)
-        self.blocks.allocate_storage(
-            num_blocks=self.capacity * chunk_blocks,
-            tokens_per_block=spec.block_size,
-            num_layers=spec.num_layers,
-            num_heads=spec.num_kv_heads,
-            head_dim=spec.head_size,
-            dtype=dtype,
-            device=self.device,
-        )
+        self.blocks = DiffusionKVBlockCache(layout)
+        self.blocks.allocate_storage(dtype=dtype, device=self.device, zero_block_ids=(0,))
         self.transport = NoisyKVTransport(self)
-        self._active_states = self.cache_manager.active_histories
-        self.resident_peak = 0
-        self.bytes_per_version = bytes_per_version
-        self.reserved_bytes = self.capacity * bytes_all_layers
-        # Pool-scoped history survives per-invocation NoisyKVState instances.
-        self._session_structural_keys: dict[str, tuple[object, ...]] = {}
-        self._retained_history: dict[str, set[Cell]] = {}
 
-    @property
-    def versions(self) -> KeysView[VersionKey]:
-        return self.slot_policy.keys.keys()
+    def policy(self, req: str) -> NoisyKVPolicy:
+        return cast(NoisyKVSequence, self.cache_manager.sequences[req]).policy
 
-    def has_version(self, key: VersionKey) -> bool:
-        return key in self.versions
+    def local_layer(self, cell: Cell) -> int:
+        layer = cell[2] - self.layer_offset
+        if not 0 <= layer < self.spec.num_layers:
+            raise ValueError(f"Cell {cell} is outside the local KV layer range")
+        return layer
 
-    def allocate_version(self, key: VersionKey) -> list[int]:
-        if not self.cache_manager.allocate(key, self.spec.max_chunk_tokens):
-            layer = self.cache_manager.owner_layer(key)
-            raise RuntimeError(f"KV slot pool exhausted on layer={layer} (capacity={self.capacity})")
-        return self.cache_manager.block_ids(key)[0]
+    def chunk_views(self, req: str, cell: Cell) -> tuple[torch.Tensor, torch.Tensor]:
+        policy = self.policy(req)
+        layer = self.blocks.layer_storage(self.local_layer(cell), policy.plane(cell, self.spec.num_planes))
+        block = policy.block_id(cell)
+        return layer.keys[block, : policy.chunk_tokens], layer.values[block, : policy.chunk_tokens]
 
-    def version_views(self, key: VersionKey, num_blocks: int) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.blocks.owner_span(key, num_blocks)
+    def publish_sink(self, req: str, cell: Cell) -> None:
+        """Make the fixed clean sink visible in every local step's attention view."""
+        if self.spec.num_planes == 1 or not self.policy(req).is_sink(cell):
+            return
+        block = self.policy(req).block_id(cell)
+        keys, values = self.chunk_views(req, cell)
+        for plane in range(1, self.spec.num_planes):
+            layer = self.blocks.layer_storage(self.local_layer(cell), plane)
+            layer.keys[block, : len(keys)].copy_(keys)
+            layer.values[block, : len(values)].copy_(values)
 
     def release_session(self, session_id: str) -> None:
-        """Finish any active invocation, then release one session's history.
-
-        The cache owns the active-state registry; callers should not inspect it
-        or construct a temporary state merely to release a session.
-        """
-        self.cache_manager.get_or_create_history(session_id, lambda: NoisyKVState(self))
         self.cache_manager.release_history(session_id)
-
-    def bind_session_structure(self, kv_id: str, key: tuple[object, ...]) -> None:
-        """Record or check the schedule fingerprint for a persistent session pool key."""
-        existing = self._session_structural_keys.get(kv_id)
-        if existing is None:
-            self._session_structural_keys[kv_id] = key
-            return
-        if existing != key:
-            raise ValueError(
-                f"session {kv_id!r} schedule structural_key mismatch: "
-                f"retained={existing!r} request={key!r}; "
-                "release_noisy_kv and restart, or keep D/S/ordering/H/blocks fixed"
-            )
-
-    def clear_session_structure(self, kv_id: str) -> None:
-        self._session_structural_keys.pop(kv_id, None)
-
-
-def clean_history_cells(schedule: CellSchedule, *, num_blocks: int) -> set[Cell]:
-    """History cells to retain across requests for ``schedule``.
-
-    Keeps the trailing ``H`` window ``[chunk_end-H, chunk_end)``. The diagonal
-    orderings read the clean KV of each retained chunk, so one version per chunk
-    is enough; a Same-Step consumer reads the version matching its own denoise
-    step, so every denoise step of the window has to survive. Same-Step
-    additionally keeps absolute chunk-0 clean sink cells for the whole session —
-    later plans still demand ``(0, D, *)`` even after the trailing window has
-    moved past chunk 0.
-    """
-    if num_blocks < 1:
-        return set()
-    t_clean = schedule.num_denoise_steps
-    cells: set[Cell] = set()
-    h = schedule.kv_history_chunks
-    if h >= 1:
-        end = schedule.chunk_end
-        start = max(0, end - h)
-        steps = range(schedule.num_denoise_steps) if schedule.ordering is Ordering.SAME_STEP else (t_clean,)
-        cells |= {(chunk, step, block) for chunk in range(start, end) for step in steps for block in range(num_blocks)}
-    if schedule.ordering is Ordering.SAME_STEP:
-        cells |= {(0, t_clean, block) for block in range(num_blocks)}
-    return cells
-
-
-def prior_history_in_pool(
-    cache: NoisyKVCache,
-    kv_id: str,
-    *,
-    chunk_base: int,
-) -> frozenset[Cell]:
-    """Resident cells for ``kv_id`` with ``chunk < chunk_base`` (outer session supplies base)."""
-    if chunk_base <= 0:
-        return frozenset()
-    return frozenset(
-        (chunk, step, block) for sid, chunk, step, block in cache.versions if sid == kv_id and chunk < chunk_base
-    )
 
 
 class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCacheLifecycle[str]):
-    """Per-invocation bridge used by the chunk executor over a shared pool."""
+    """Per-invocation attention views over session-owned block tables."""
 
     def __init__(self, cache: NoisyKVCache) -> None:
         self.cache = cache
         self._plans: dict[str, CellPlan] = {}
-        self._chunk_tokens: dict[str, int] = {}
-        self._last_use_global: dict[str, dict[Cell, int]] = {}
-        self._retain = cache._retained_history
-        self._local_tasks: dict[str, frozenset[Cell]] = {}
-        self._completion_global: dict[str, dict[Cell, int]] = {}
+        self._persistent: set[str] = set()
         self._prepared_tasks: set[tuple[str, Cell]] = set()
-        self.bytes_sent = 0
-        self.bytes_received = 0
-        self.transfers_deduped = 0
         self._inflight: tuple[Inflight, ...] = ()
         self._rank = 0
         self._pp_group: Any | None = None
@@ -573,12 +319,12 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         self._prepare_buf_width: int = -1
 
     @property
-    def resident_versions(self) -> int:
-        return len(self.cache.versions)
+    def bytes_sent(self) -> int:
+        return self.cache.transport.bytes_sent
 
     @property
-    def uses_comm_stream(self) -> bool:
-        return self.cache.transport.uses_comm_stream
+    def bytes_received(self) -> int:
+        return self.cache.transport.bytes_received
 
     def bind_rank(self, rank: int, pp_group: Any | None) -> None:
         if self._plans and rank != self._rank:
@@ -589,115 +335,93 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
     def wait_sends(self) -> None:
         self.cache.transport.wait_sends()
 
-    def protect(self, req: str, cells: Iterable[Cell]) -> None:
-        """Keep ``cells`` for ``req`` out of last-use eviction and end_request release."""
-        if self.cache._active_states.get(req) is not self:
-            raise ValueError(f"Noisy KV owner {req!r} has no active request in this state")
-        bucket = self._retain.setdefault(req, set())
-        bucket.update(cells)
-
-    def begin_request(
-        self,
-        req: str,
-        plan: CellPlan,
-        *,
-        chunk_tokens: int,
-        t0: int = 0,
-        retain: Collection[Cell] | None = None,
-    ) -> None:
-        if chunk_tokens <= 0 or chunk_tokens % self.cache.spec.block_size != 0:
-            raise ValueError("chunk_tokens must be a positive multiple of block_size")
-        if chunk_tokens > self.cache.spec.max_chunk_tokens:
-            raise ValueError("chunk_tokens exceeds max_chunk_tokens")
+    def begin_request(self, req: str, plan: CellPlan, *, chunk_tokens: int, persist: bool = False) -> None:
+        spec = self.cache.spec
+        schedule = plan.schedule
+        if not 0 < chunk_tokens <= spec.max_chunk_tokens or chunk_tokens % spec.block_size:
+            raise ValueError("chunk_tokens must fit max_chunk_tokens and be a positive multiple of block_size")
         if not 0 <= self._rank < plan.world:
             raise ValueError(f"rank {self._rank} out of range for world {plan.world}")
-        self.cache.cache_manager.activate_history(req, self)
+        if schedule.kv_history_chunks > spec.max_history_chunks:
+            raise ValueError("Noisy KV history exceeds max_history_chunks")
+        manager = self.cache.cache_manager
+        if not req or req in manager.active_histories:
+            raise RuntimeError(f"Noisy KV owner {req!r} is empty or already has an active request")
+        if persist and schedule.ordering is Ordering.SAME_STEP and not schedule.same_step_has_sink:
+            raise ValueError("Persistent Same-Step requires a clean sink")
+        if req in manager.sequences:
+            previous = self.cache.policy(req)
+            if (
+                previous.schedule.structural_key() != schedule.structural_key()
+                or previous.chunk_tokens != chunk_tokens
+                or previous.schedule.same_step_has_sink != schedule.same_step_has_sink
+            ):
+                raise ValueError(f"session {req!r} schedule structural_key mismatch")
+            if previous.schedule.chunk_end != schedule.chunk_base:
+                raise ValueError(f"session {req!r} expected chunk_base={previous.schedule.chunk_end}")
+            table = previous.block_ids
+            sequence = cast(NoisyKVSequence, manager.sequences[req])
+        else:
+            if schedule.chunk_base and (schedule.kv_history_chunks or schedule.same_step_has_sink):
+                raise ValueError(f"session {req!r} missing history for chunk_base={schedule.chunk_base}")
+            count = NoisyKVPolicy.required_blocks(schedule)
+            tokens = count * spec.max_chunk_tokens
+            sequence = NoisyKVSequence(req, chunk_size=tokens)
+            manager.register_sequence(sequence)
+            try:
+                if not manager.allocate(sequence, tokens):
+                    raise RuntimeError(f"Noisy KV pool exhausted for {req!r}, need {count} blocks")
+                table = tuple(manager.block_ids(sequence)[0])
+            except Exception:
+                manager.release(sequence)
+                raise
+        sequence.policy = NoisyKVPolicy(schedule, chunk_tokens, table)
+        manager.activate_history(req, self)
         self._plans[req] = plan
-        self._chunk_tokens[req] = chunk_tokens
-        self._local_tasks[req] = frozenset(
-            task for slot in range(plan.num_slots) if (task := plan.task(slot, self._rank)) is not None
-        )
-        mapped = {version: t0 + slot for version, slot in plan.last_use(self._rank).items()}
-        self._last_use_global[req] = mapped
-        self._completion_global[req] = {cell: t0 + plan.completion_tick(cell) for cell in self._local_tasks[req]}
-        # An explicit policy replaces the previous call's keep set. Prior
-        # sources remain alive through the plan's last-use table, not retention.
-        if retain is not None:
-            self._retain[req] = set(retain)
+        if persist:
+            self._persistent.add(req)
 
     def chunk_tokens(self, req: str) -> int:
-        """Public read for mainline ``SupportsNoisyPPKV`` (admit token-uniformity)."""
-        return self._chunk_tokens[req]
+        return self.cache.policy(req).chunk_tokens
 
-    def set_inflight(self, inflight: tuple[Inflight, ...]) -> None:
-        self._inflight = inflight
-
-    def retain_history(self, req: str, versions: Collection[Cell]) -> None:
-        """Retain resident versions selected by the model's history policy."""
-        if req not in self._plans:
-            raise ValueError(f"Noisy KV owner {req!r} has no active request")
-        missing = {_version_key(req, version) for version in versions}.difference(self.cache.versions)
-        if missing:
-            raise ValueError(f"Cannot retain nonresident Noisy KV versions: {sorted(missing)}")
-        self.protect(req, versions)
+    def set_inflight(self, inflight: Sequence[Inflight]) -> None:
+        self._inflight = tuple(inflight)
 
     def finish_request(self, owner: str) -> None:
-        """Finish computation and retire temporary KV, preserving selected history."""
-        self.end_request(owner)
+        if owner not in self._plans:
+            return
+        if owner in self._persistent:
+            self.cache.transport.drain(owner)
+            self.cache.cache_manager.deactivate_history(owner, self)
+            self._persistent.remove(owner)
+            self._plans.pop(owner)
+            self._prepared_tasks = {task for task in self._prepared_tasks if task[0] != owner}
+        else:
+            self.end_request(owner)
 
     def release_history(self, owner: str) -> None:
-        """Release retained storage only after this owner's computation ends."""
-        if owner in self.cache._active_states:
+        if owner in self.cache.cache_manager.active_histories:
             raise RuntimeError("Finish the Noisy KV request before releasing its history")
-        self.end_request(owner, retain=())
-        self.cache.clear_session_structure(owner)
+        self.end_request(owner)
 
-    def _is_retained(self, req: str, version: Cell) -> bool:
-        return version in self._retain.get(req, ())
-
-    def end_request(self, req: str, *, retain: Collection[Cell] | None = None) -> None:
-        """Finish one admitted request.
-
-        ``retain is None`` keeps the existing protect set (normal plan
-        completion). ``retain=()`` clears retained versions for ``req``.
-        """
-        active = self.cache._active_states.get(req)
-        if active is not None and active is not self:
+    def end_request(self, req: str) -> None:
+        """Drop an ephemeral or failed request after all its P2P operations retire."""
+        manager = self.cache.cache_manager
+        if manager.histories.get(req, self) is not self:
             raise RuntimeError(f"Noisy KV owner {req!r} is active in another state")
-        self.cache.transport.wait_sends()
-        keep_cells = set(retain) if retain is not None else self._retain.get(req, set())
-        keep = {_version_key(req, cell) for cell in keep_cells}
-        drop = [key for key in self.cache.versions if key[0] == req and key not in keep]
-        for key in drop:
-            self.cache.transport.discard(key)
-        for key in drop:
-            self.cache.cache_manager.release(key)
+        if req in manager.sequences:
+            self.cache.transport.drain(req)
+            manager.release(manager.sequences[req])
+        manager.forget_history(req, self)
         self._plans.pop(req, None)
-        self._chunk_tokens.pop(req, None)
-        self._last_use_global.pop(req, None)
-        self._local_tasks.pop(req, None)
-        self._completion_global.pop(req, None)
-        self._prepared_tasks.difference_update(tuple(item for item in self._prepared_tasks if item[0] == req))
-        if keep_cells:
-            self.cache.cache_manager.deactivate_history(req, self)
-            self._retain[req] = set(keep_cells)
-        else:
-            self._retain.pop(req, None)
-            self.cache.cache_manager.forget_history(req, self)
-
-    release_session = release_history
+        self._persistent.discard(req)
+        self._prepared_tasks = {task for task in self._prepared_tasks if task[0] != req}
 
     def reset_all(self) -> None:
-        if any(state is not self for state in self.cache._active_states.values()):
+        manager = self.cache.cache_manager
+        if any(state is not self for state in manager.active_histories.values()):
             raise RuntimeError("Cannot reset a Noisy KV cache with requests active in another state")
-        self.cache.transport.wait_sends()
-        owners = (
-            self.cache.cache_manager.histories.keys()
-            | self._retain.keys()
-            | self.cache._session_structural_keys.keys()
-            | {key[0] for key in self.cache.versions}
-        )
-        for req in owners:
+        for req in tuple(manager.histories):
             self.cache.release_session(req)
         self._inflight = ()
         self._clear_prepare_caches()
@@ -768,7 +492,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             plan = self._plans.get(req)
             if plan is None:
                 raise ValueError(f"Noisy KV owner {req!r} has no active request")
-            if task not in self._local_tasks.get(req, ()):
+            if not plan.owns(task, self._rank):
                 raise ValueError(f"Noisy KV task {task} is not scheduled locally for owner {req!r}")
         spec = self.cache.spec
         pool = self.cache.blocks
@@ -778,25 +502,20 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         max_seq_len = (h + 1 + sink) * spec.max_chunk_tokens
         max_query_len = self.cache.max_batch_size * spec.max_chunk_tokens
         batch: list[list[NoisyLayerContext]] = []
-        device = pool.key_pools[0].device
+        device = self.cache.device
         self._ensure_prepare_bufs(width, device)
         assert self._block_table_cpu is not None and self._block_table_dev is not None
         assert self._seq_lens_dev is not None
         share_bufs = len(tasks) <= 1
         for req, task in tasks:
-            chunk_tokens = self._chunk_tokens[req]
-            num_chunk_blocks = chunk_tokens // spec.block_size
-            plan = self._plans[req]
-            srcs = plan.sources(task, self._rank)
-            write_key = _version_key(req, task)
+            policy = self.cache.policy(req)
+            chunk_tokens = policy.chunk_tokens
+            srcs = self._plans[req].sources(task, self._rank)
             blocks: list[int] = []
             for src in srcs:
-                src_key = _version_key(req, src.version)
-                if not self.cache.has_version(src_key):
-                    raise RuntimeError(f"I5: source {src_key} missing at prepare")
-                blocks.extend(self.cache.cache_manager.block_ids(src_key)[0][:num_chunk_blocks])
-            write_blocks = self.cache.allocate_version(write_key)
-            blocks.extend(write_blocks[:num_chunk_blocks])
+                blocks.extend(pool.layout.attention_pages(policy.block_id(src.version), spec.block_size, chunk_tokens))
+            write_blocks = pool.layout.attention_pages(policy.block_id(task), spec.block_size, chunk_tokens)
+            blocks.extend(write_blocks)
             if len(blocks) > width:
                 raise RuntimeError(f"block_table width {width} too small for {len(blocks)} blocks")
             # Do not overwrite pinned CPU source while a prior non_blocking H2D is in flight.
@@ -812,13 +531,14 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             block_table = self._block_table_dev if share_bufs else self._block_table_dev.clone()
             seq_lens = self._seq_lens_dev if share_bufs else self._seq_lens_dev.clone()
             video_slots = self._cached_write_slots(write_blocks[0], chunk_tokens, device)
-            local_layer = self.cache.cache_manager.owner_layer(write_key)
+            local_layer = self.cache.local_layer(task)
+            key_pool, value_pool = pool.slot_views(local_layer, policy.plane(task, spec.num_planes))
             batch.append(
                 [
                     NoisyLayerContext(
                         layer_idx=local_layer,
-                        key_pool=pool.key_pools[local_layer],
-                        value_pool=pool.value_pools[local_layer],
+                        key_pool=key_pool,
+                        value_pool=value_pool,
                         block_size=spec.block_size,
                         video_slots=video_slots,
                         block_table=block_table,
@@ -831,7 +551,6 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
                 ]
             )
         self._prepared_tasks.update((req, task) for req, task in tasks)
-        self.cache.resident_peak = max(self.cache.resident_peak, self.resident_versions)
         return batch
 
     def publish(self, tasks: Sequence[tuple[str, Cell]]) -> None:
@@ -841,92 +560,43 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         for req, task in tasks:
             if (req, task) not in self._prepared_tasks:
                 raise RuntimeError(f"Noisy KV task {task} was not prepared for owner {req!r}")
-            if not self.cache.has_version(_version_key(req, task)):
-                raise RuntimeError(f"Noisy KV task {task} has no reserved write cell for owner {req!r}")
+        for req, task in tasks:
+            self.cache.publish_sink(req, task)
         self._prepared_tasks.difference_update((req, task) for req, task in tasks)
 
-    def exchange(self, slot: int) -> list[Any]:
-        transfers = union_transfers(self._inflight, slot)
-        self.transfers_deduped = len(transfers)
-        handles = self.cache.transport.exchange(
-            transfers, rank=self._rank, pp_group=self._pp_group, chunk_tokens_by_request=self._chunk_tokens
-        )
-        self.bytes_sent = self.cache.transport.bytes_sent
-        self.bytes_received = self.cache.transport.bytes_received
-        return handles
+    def exchange(self, slot: int) -> None:
+        self.cache.transport.exchange(union_transfers(self._inflight, slot), rank=self._rank, pp_group=self._pp_group)
 
-    def exchange_and_await_prior_handoffs(self, global_slot: int) -> list[Any]:
+    def exchange_and_await_prior_handoffs(self, global_slot: int) -> None:
         """Exchange prior-history KV for requests whose first cell is ``global_slot``.
 
         Must run before ``prepare`` of that first cell: the normal per-slot
         ``exchange`` happens after forward, which is too late for continuation
         history that is only resident on the owner rank.
         """
-        transfers: list[RequestKVTransfer] = []
-        wanted: set[VersionKey] = set()
-        for item in self._inflight:
-            if global_slot != item.t0:
-                continue
-            for xfer in item.plan.transfers(PRIOR_HANDOFF_SLOT):
-                transfers.append(RequestKVTransfer(req=item.req, version=xfer.version, src=xfer.src, dst=xfer.dst))
-                if xfer.dst == self._rank:
-                    wanted.add(_version_key(item.req, xfer.version))
-        if not transfers:
-            return []
-        ordered = tuple(sorted(transfers, key=lambda x: (x.src, x.dst, x.req, x.version)))
-        handles = self.cache.transport.exchange(
-            ordered, rank=self._rank, pp_group=self._pp_group, chunk_tokens_by_request=self._chunk_tokens
-        )
-        self.bytes_sent = self.cache.transport.bytes_sent
-        self.bytes_received = self.cache.transport.bytes_received
-        for handle in handles:
-            if handle is not None:
-                handle.wait()
-        if self.uses_comm_stream:
-            self.cache.transport.wait_sends()
-        if wanted:
-            self.cache.transport.await_ready(frozenset(wanted))
-            self.bytes_received = self.cache.transport.bytes_received
-        return handles
-
-    def evict(self, slot: int) -> None:
-        if self.uses_comm_stream:
-            self.cache.transport.wait_sends()
-        drop: list[VersionKey] = []
-        for req, used in self._last_use_global.items():
-            for version, last in used.items():
-                completion = self._completion_global.get(req, {}).get(version, last)
-                if max(last, completion) <= slot and not self._is_retained(req, version):
-                    drop.append(_version_key(req, version))
-        for key in drop:
-            self.cache.transport.discard(key)
-            self.cache.cache_manager.release(key)
-            req, chunk, step, block = key
-            self._last_use_global[req].pop((chunk, step, block))
-        self.cache.resident_peak = max(self.cache.resident_peak, self.resident_versions)
+        starting = tuple(item for item in self._inflight if item.t0 == global_slot)
+        if not starting:
+            return
+        transfers = union_transfers(starting, global_slot + PRIOR_HANDOFF_SLOT)
+        if transfers:
+            self.cache.transport.exchange(transfers, rank=self._rank, pp_group=self._pp_group)
+            self.wait_sends()
+            self.cache.transport.await_ready(frozenset((x.req, x.version) for x in transfers if x.dst == self._rank))
 
     def await_ready(self, slot: int) -> int:
-        wanted = {_version_key(req, version) for req, version in union_wait_ready(self._inflight, slot, self._rank)}
-        pending = self.cache.transport.await_ready(frozenset(wanted))
-        self.bytes_sent = self.cache.transport.bytes_sent
-        self.bytes_received = self.cache.transport.bytes_received
-        return pending
+        return self.cache.transport.await_ready(union_wait_ready(self._inflight, slot, self._rank))
 
     def await_task_sources(self, tasks: tuple[tuple[str, Cell], ...]) -> int:
         """Wait remote history KV before attention reads it (first or later consume)."""
-        wanted: set[VersionKey] = set()
+        wanted: set[tuple[str, Cell]] = set()
         for req, task in tasks:
             plan = self._plans.get(req)
             if plan is None:
                 continue
             for src in plan.sources(task, self._rank):
                 if src.owner != self._rank:
-                    wanted.add(_version_key(req, src.version))
-        pending = self.cache.transport.await_ready(frozenset(wanted))
-        self.bytes_sent = self.cache.transport.bytes_sent
-        self.bytes_received = self.cache.transport.bytes_received
-        return pending
+                    wanted.add((req, src.version))
+        return self.cache.transport.await_ready(frozenset(wanted))
 
     def drain(self) -> None:
-        self.cache.transport.drain_all()
-        self.bytes_received = self.cache.transport.bytes_received
+        self.cache.transport.drain()

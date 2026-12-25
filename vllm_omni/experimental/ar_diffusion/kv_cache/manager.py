@@ -18,7 +18,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.request import RequestStatus
 
 from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockCache
-from vllm_omni.diffusion.diffusion_kv.layout import build_kv_cache_tensor
+from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout, build_kv_cache_tensor
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec, ARDiffusionSegmentedKVSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import (
@@ -199,12 +199,12 @@ def build_kv_manager(
     *,
     enable_caching: bool = False,
 ) -> KVCacheManager:
-    return _build_diffusion_kv_manager(
+    return build_diffusion_kv_manager(
         spec, layer_names, num_blocks, max_model_len, enable_caching=enable_caching
     ).native_manager
 
 
-def _build_diffusion_kv_manager(
+def build_diffusion_kv_manager(
     spec: ChunkWindowSpec,
     layer_names: Sequence[str],
     num_blocks: int,
@@ -546,7 +546,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             )
 
         layer_names = [f"ar_diffusion.layer.{i}" for i in range(num_layers)]
-        self.cache_manager = _build_diffusion_kv_manager(self.spec, layer_names, num_blocks, max_model_len)
+        self.cache_manager = build_diffusion_kv_manager(self.spec, layer_names, num_blocks, max_model_len)
         self.manager = self.cache_manager.native_manager
         self._adapters = self.cache_manager.sequences
         self.managed_num_blocks = num_blocks
@@ -564,7 +564,14 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         )
         self.null_block_id = self.manager.block_pool.null_block.block_id
 
-        self.blocks = DiffusionKVBlockCache(self.cache_manager)
+        layout = DiffusionKVBlockLayout(
+            num_layers=self.num_layers,
+            num_blocks=self.num_blocks_total,
+            tokens_per_block=self.block_size,
+            num_heads=self.num_kv_heads,
+            head_dim=self.head_size,
+        )
+        self.blocks = DiffusionKVBlockCache(layout)
         # reuse_history_staging: one contiguous (K, V) pair per layer, sized to the padded visible window this
         # cache admits and budgeted above, owned here next to the pools it stages from. Allocated outside any
         # capture and marked static, so compiled regions treat it as a stable input rather than a new tensor.
@@ -579,23 +586,14 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
                 raise
             error = exc
         if segmented is not None and not self.agree_segmented_allocation(error is None):
-            self.blocks = DiffusionKVBlockCache(self.cache_manager)
+            self.blocks = DiffusionKVBlockCache(layout)
             self.segmented_staging.clear()
             raise RuntimeError("AR-Diffusion segmented KV pool allocation failed on a worker") from error
 
     def _allocate_storage(self) -> None:
         if not self._allocate_tensors:
             return
-        self.blocks.allocate_storage(
-            num_blocks=self.num_blocks_total,
-            tokens_per_block=self.block_size,
-            num_layers=self.num_layers,
-            num_heads=self.num_kv_heads,
-            head_dim=self.head_size,
-            dtype=self.dtype,
-            device=self.device,
-            zero_block_ids=(0,),
-        )
+        self.blocks.allocate_storage(dtype=self.dtype, device=self.device, zero_block_ids=(0,))
         if self.history_staging_tokens and self.segmented_spec is None:
             self.history_staging = self._allocate_staging_layers(self.history_staging_tokens)
         if self.segmented_spec is not None:

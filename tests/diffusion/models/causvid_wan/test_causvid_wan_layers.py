@@ -478,7 +478,6 @@ def test_pipeline_rejects_token_count_change_before_admission(shape):
         ARDiffusionNoisyKVSpec(1, 1, 1, 16, 16, 1),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=1,
     )
     ctx = ARDiffusionCellContext(CellRunSpec(CellTopology(1, 1)), NoisyKVState(cache))
@@ -491,7 +490,7 @@ def test_pipeline_rejects_token_count_change_before_admission(shape):
         with pytest.raises(ValueError, match="does not match preallocated NoisyKV"):
             pipeline.forward(req)
     assert pipeline.block_size == pipeline.max_chunk_tokens == cache.spec.max_chunk_tokens == 16
-    assert not ctx.pending and not ctx.inflight and not cache.versions
+    assert not ctx.pending and not ctx.inflight and not cache.cache_manager.sequences
 
 
 def test_latent_adapter_g_gt1_packs_hidden_and_advances_on_last_only():

@@ -453,7 +453,7 @@ def test_initial_peer_allocation_failure_releases_successful_rank_storage(monkey
     with pytest.raises(RuntimeError, match="pool allocation failed"):
         make_cache(agree_staging_allocation=lambda _: False)
     cache = allocated[0]
-    assert not cache.blocks.key_pools and not cache.blocks.value_pools and not cache.blocks.layers
+    assert not cache.blocks.key_pools and not cache.blocks.value_pools and not cache.blocks.planes
     assert not cache.segmented_staging
 
 

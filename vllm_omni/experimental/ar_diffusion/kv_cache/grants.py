@@ -5,28 +5,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVAdmissionError, DiffusionKVCacheManager
-from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVSlotPolicy, VersionKey
 from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVBlockGrant
-from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import (
-    PRIOR_HANDOFF_SLOT,
-    Cell,
-    CellPlan,
-    CellSchedule,
-    Inflight,
-    Ordering,
-    build_cell_plan,
-    can_admit,
-    expected_prior_cells,
-)
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput, NewRequestData
-from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import clean_history_cells
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import visible_window_blocks
 from vllm_omni.experimental.ar_diffusion.tick_protocol import AR_DIFFUSION_TICK_KEY
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -37,17 +24,8 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
     from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
     from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionSegmentedKVSpec
-    from vllm_omni.experimental.ar_diffusion.request_binding import KVRequestBinding
 
 logger = init_logger(__name__)
-
-
-@dataclass(frozen=True)
-class KVResidency:
-    """Rank-local physical ownership after all writes and releases retire."""
-
-    pages: frozenset[int] = frozenset()
-    versions: dict[VersionKey, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -76,35 +54,32 @@ class WindowDemand:
 
 
 @dataclass(frozen=True)
-class CellDemand:
-    pp_rank: int
-    layer_offset: int
-    num_layers: int
-    chunk_tokens: int
-    schedules: tuple[tuple[KVRequestBinding, CellSchedule], ...]
-    deferred_eviction: bool = False
-    max_batch_size: int = 1
+class RingDemand:
+    """Each native block covers one chunk across all layers and planes."""
+
+    persistent: int
+    temporary: tuple[int, ...]
+    max_batch_size: int
+    recyclable: tuple[int, ...] = ()
+
+    def peak_blocks(self, block_size: int) -> int:
+        # Temporary rings can be reused once their requests finish.
+        return self.persistent + sum(sorted(self.temporary, reverse=True)[: self.max_batch_size])
 
 
 @dataclass(frozen=True)
 class KVExecutionRequest:
     config: KVCacheConfig
-    resident: KVResidency
-    demand: WindowDemand | CellDemand
+    resident: frozenset[int]
+    demand: WindowDemand | RingDemand
     owners: tuple[str, ...] = ()
-
-    @property
-    def geometry(self) -> tuple:
-        if isinstance(self.demand, CellDemand):
-            return self.config, self.demand.layer_offset, self.demand.num_layers, self.demand.chunk_tokens
-        return (self.config,)
 
 
 @dataclass(frozen=True)
 class KVExecutionResult:
     rank: int
     generation: int
-    resident: KVResidency
+    resident: frozenset[int]
     successful: bool
 
 
@@ -113,43 +88,24 @@ class _RankPool:
 
     def __init__(self, request: KVExecutionRequest):
         config = request.config
-        self.geometry = request.geometry
+        self.config = config
         self.block_size = int(config.kv_cache_groups[0].block_size)
-        self.slots = None
-        demand = request.demand
-        if isinstance(demand, CellDemand):
-            width = demand.chunk_tokens // self.block_size
-            self.slots = DiffusionKVSlotPolicy(
-                capacity=config.num_blocks // width,
-                num_layers=demand.num_layers,
-                blocks_per_slot=width,
-                block_size=self.block_size,
-                layer_offset=demand.layer_offset,
-            )
         self.manager = DiffusionKVCacheManager(
             config,
-            allocation_policy=self.slots,
             max_model_len=config.num_blocks * self.block_size,
             scheduler_block_size=self.block_size,
             hash_block_size=self.block_size,
         )
         self.held: set[int] = set()
 
-    def reconcile(self, resident: KVResidency) -> None:
+    def reconcile(self, resident: frozenset[int]) -> None:
         """Also account for close/reset/undo RPCs between scheduler waves."""
-        if self.slots is not None:
-            for key in tuple(self.slots.keys):
-                if self.slots.keys[key] * self.slots.blocks_per_slot != resident.versions.get(key):
-                    self.manager.release(key)
-            for key, start in resident.versions.items():
-                self.slots.install(key, start)
-            return
         pool = self.manager.native_manager.block_pool
-        pool.free_blocks(pool.blocks[i] for i in self.held - resident.pages)
-        pool.touch([pool.blocks[i] for i in resident.pages - self.held])
-        self.held = set(resident.pages)
+        pool.free_blocks(pool.blocks[i] for i in self.held - resident)
+        pool.touch([pool.blocks[i] for i in resident - self.held])
+        self.held = set(resident)
 
-    def reserve_pages(self, demand: WindowDemand) -> tuple[int, ...]:
+    def reserve_pages(self, demand: WindowDemand | RingDemand) -> tuple[int, ...]:
         pool = self.manager.native_manager.block_pool
         if not self.held.issuperset(demand.recyclable) or len(set(demand.recyclable)) != len(demand.recyclable):
             raise ValueError("Invalid recyclable AR KV pages")
@@ -159,94 +115,6 @@ class _RankPool:
         new_ids = tuple(block.block_id for block in pool.get_new_blocks(count))
         self.held.update(new_ids)
         return new_ids + demand.recyclable
-
-    def reserve_versions(self, demand: CellDemand, plans: dict[CellSchedule, CellPlan]) -> dict[VersionKey, int]:
-        """Simulate Cell admission, writes, receives and eviction in tick order."""
-        assert self.slots is not None
-        if demand.max_batch_size < 1:
-            raise ValueError("Noisy KV max_batch_size must be positive")
-
-        prepared = []
-        for binding, schedule in demand.schedules:
-            if schedule not in plans:
-                plans[schedule] = build_cell_plan(schedule, prior_history=expected_prior_cells(schedule))
-            plan = plans[schedule]
-            keep = clean_history_cells(schedule, num_blocks=schedule.num_blocks) if binding.persist else set()
-            prepared.append((binding, plan, keep))
-
-        # Lifecycle reset is batch-wide on the Worker, before any request starts.
-        for binding, _, _ in prepared:
-            if binding.reset:
-                for key in tuple(self.slots.keys):
-                    if key[0] == binding.owner:
-                        self.manager.release(key)
-
-        starts: dict[VersionKey, int] = {}
-        pending = list(prepared)
-        inflight: list[Inflight] = []
-        retained = {binding.owner: keep for binding, _, keep in prepared}
-        tick = 0
-        while pending or inflight:
-            # ARDiffusionCellContext.admit_pending admits an ordered prefix and
-            # leaves the first blocked item, and every later item, for next tick.
-            while pending:
-                binding, plan, _ = pending[0]
-                if inflight and (
-                    plan.schedule.ordering is Ordering.SAME_STEP
-                    or any(item.plan.schedule.ordering is Ordering.SAME_STEP for item in inflight)
-                ):
-                    break
-                if not can_admit(tuple(inflight), tick, plan, max_batch_size=demand.max_batch_size):
-                    break
-                inflight.append(Inflight(binding.owner, tick, plan))
-                pending.pop(0)
-
-            active = tuple(inflight)
-            for item in active:
-                local_tick = tick - item.t0
-                events: list[Cell] = []
-                if local_tick == 0:
-                    events.extend(x.version for x in item.plan.transfers(PRIOR_HANDOFF_SLOT) if x.dst == demand.pp_rank)
-                task = item.plan.task(local_tick, demand.pp_rank)
-                if task is not None:
-                    events.append(task)
-                events.extend(x.version for x in item.plan.transfers(local_tick) if x.dst == demand.pp_rank)
-                for cell in dict.fromkeys(events):
-                    key = (item.req, *cell)
-                    if not self.manager.allocate(key, demand.chunk_tokens):
-                        raise DiffusionKVAdmissionError(f"Noisy KV pool exhausted for {key!r}")
-                    starts[key] = self.manager.block_ids(key)[0][0]
-
-            finished: list[Inflight] = []
-            for item in active:
-                local_tick = tick - item.t0
-                if local_tick + 1 == item.plan.num_slots:
-                    finished.append(item)
-                    for key in tuple(self.slots.keys):
-                        if key[0] == item.req and (key[1], key[2], key[3]) not in retained[item.req]:
-                            self.manager.release(key)
-
-            # Synchronous sends retire this tick. The comm-stream path retires
-            # the preceding tick after current-tick allocations have completed.
-            expired_at = tick - int(demand.deferred_eviction)
-            for item in active:
-                if item in finished:
-                    continue
-                local_expired_at = expired_at - item.t0
-                keep = retained[item.req]
-                for cell, last in item.plan.last_use(demand.pp_rank).items():
-                    key = (item.req, *cell)
-                    if last <= local_expired_at and cell not in keep:
-                        self.manager.release(key)
-
-            if active:
-                completed = set(finished)
-                inflight = [item for item in inflight if item not in completed]
-            if pending and not inflight and not active:
-                raise RuntimeError("Noisy KV grant planner made no progress")
-            tick += 1
-
-        return starts
 
 
 class KVGrantScheduler:
@@ -336,26 +204,19 @@ class KVGrantScheduler:
         if len(requests) != self.world_size:
             raise ValueError("Missing rank-local KV execution request")
         if not self.pools or any(
-            pool.geometry != request.geometry for pool, request in zip(self.pools, requests, strict=True)
+            pool.config != request.config for pool, request in zip(self.pools, requests, strict=True)
         ):
             self.close()
             self.pools = [_RankPool(request) for request in requests]
         self.generation += 1
         output.kv_block_grants = ()
         grants = []
-        plans: dict[CellSchedule, CellPlan] = {}
         ids = tuple(output.scheduled_request_ids)
         try:
             for rank, (pool, request) in enumerate(zip(self.pools, requests, strict=True)):
                 pool.reconcile(request.resident)
-                demand = request.demand
-                if isinstance(demand, WindowDemand):
-                    grant = DiffusionKVBlockGrant(rank, self.generation, ids, block_ids=pool.reserve_pages(demand))
-                else:
-                    grant = DiffusionKVBlockGrant(
-                        rank, self.generation, ids, version_starts=pool.reserve_versions(demand, plans)
-                    )
-                grants.append(grant)
+                block_ids = pool.reserve_pages(request.demand)
+                grants.append(DiffusionKVBlockGrant(rank, self.generation, ids, block_ids))
         except Exception:
             for pool, request in zip(self.pools, requests, strict=True):
                 pool.reconcile(request.resident)
@@ -370,11 +231,8 @@ class KVGrantScheduler:
             prior = request.resident
             if (report.rank, report.generation) != (grant.rank, grant.generation):
                 raise RuntimeError("Stale KV grant acknowledgement")
-            if not (report.resident.pages - prior.pages).issubset(grant.block_ids):
+            if not (report.resident - prior).issubset(grant.block_ids):
                 raise RuntimeError("Worker retained pages outside its KV grant")
-            for key, start in report.resident.versions.items():
-                if prior.versions.get(key) != start and grant.version_starts.get(key) != start:
-                    raise RuntimeError("Worker retained a version outside its KV grant")
         for pool, report in zip(self.pools, reports, strict=True):
             pool.reconcile(report.resident)
         self.pending = ()
@@ -383,7 +241,7 @@ class KVGrantScheduler:
 
     def close(self) -> None:
         for pool in self.pools:
-            pool.reconcile(KVResidency())
+            pool.reconcile(frozenset())
             pool.manager.close()
         self.pools.clear()
         self.pending = ()

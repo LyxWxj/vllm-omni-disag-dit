@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import TypeVar
 
 import pytest
@@ -21,7 +22,7 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache import ARDiffusionKVCache, ARDiffusionKVConfig
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
-from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVState, NoisyLayerContext, prior_history_in_pool
+from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVState, NoisyLayerContext
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedLayerContext,
     ARDiffusionPagedLayerInputs,
@@ -110,18 +111,16 @@ def test_real_backends_prepare_publish_finish_retained_release(kind):
         state = NoisyKVState(cache)
         plan = _history_plan()
         owner = "session"
-        state.begin_request(owner, plan, chunk_tokens=4)
+        state.begin_request(owner, plan, chunk_tokens=4, persist=True)
         cell = next(plan.task(slot, 0) for slot in range(plan.num_slots) if plan.task(slot, 0) is not None)
         task = (owner, cell)
         noisy_layers: list[NoisyLayerContext] = _forward(state, (task,))[0]
         slots = noisy_layers[0].video_slots
         keys = noisy_layers[0].key_pool
-        assert noisy_layers[0].layer_idx == cache.cache_manager.owner_layer((owner, *cell))
-        write_blocks = cache.cache_manager.block_ids((owner, *cell))[0]
-        assert slots[0] == write_blocks[0] * cache.spec.block_size
-        state.retain_history(owner, [cell])
+        assert noisy_layers[0].layer_idx == cache.local_layer(cell)
+        history = cache.policy(owner).block_ids
+        assert slots[0] == cache.policy(owner).block_id(cell) * cache.spec.max_chunk_tokens
         lifecycle = state
-        history = (owner, *cell)
     lifecycle.finish_request(owner)
     torch.testing.assert_close(keys[slots], torch.full_like(keys[slots], 3))
     if kind == "paged":
@@ -131,9 +130,9 @@ def test_real_backends_prepare_publish_finish_retained_release(kind):
             state.prepare((task,))
         cache.release_history(state.adapter("negative"))
     else:
-        assert cache.has_version(history)
+        assert cache.policy(owner).block_ids == history
         lifecycle.release_history(owner)
-        assert not cache.has_version(history)
+        assert owner not in cache.cache_manager.sequences
         with pytest.raises(ValueError, match="no active request"):
             state.prepare((task,))
 
@@ -145,19 +144,16 @@ def test_shared_manager_owns_real_backend_history_and_release(kind):
         state = NoisyKVState(cache)
         manager = cache.cache_manager
         plan = _history_plan()
-        state.begin_request("session", plan, chunk_tokens=4)
+        state.begin_request("session", plan, chunk_tokens=4, persist=True)
         cell = next(plan.task(slot, 0) for slot in range(plan.num_slots) if plan.task(slot, 0) is not None)
         task = ("session", cell)
         _forward(state, (task,))
-        state.retain_history("session", [cell])
-        version = ("session", *cell)
         assert manager.active_histories["session"] is state
-        assert cache.blocks.manager is manager
-        slots_before = tuple(tuple(free) for free in cache.slot_policy.free)
+        sequence = manager.sequences["session"]
+        table = cache.policy("session").block_ids
         manager.finish_request("session")
         assert not manager.active_histories
-        assert cache.has_version(version)
-        assert slots_before == tuple(tuple(free) for free in cache.slot_policy.free)
+        assert table == tuple(manager.block_ids(sequence)[0])
     elif kind == "segmented":
         from tests.diffusion.ar_diffusion.test_segmented_kv import append, make_cache, make_state
 
@@ -182,82 +178,36 @@ def test_shared_manager_owns_real_backend_history_and_release(kind):
     assert not manager.histories
     assert not manager.active_histories
     assert not manager.sequences
-    if kind == "cell":
-        assert not cache.versions
-        assert all(len(free) == cache.capacity for free in cache.slot_policy.free)
-    else:
-        assert manager.native_manager.block_pool.get_num_free_blocks() == cache.managed_num_blocks - 1
+    assert (
+        manager.native_manager.block_pool.get_num_free_blocks() == manager.native_manager.kv_cache_config.num_blocks - 1
+    )
 
 
-def test_shared_manager_release_retry_keeps_noisy_history_and_other_session():
-    cache = _cache()
+@pytest.mark.parametrize("close", [False, True])
+def test_shared_manager_wait_failure_preserves_tables_until_retry(close):
+    cache = _cache(max_batch_size=2)
     manager = cache.cache_manager
     state = NoisyKVState(cache)
-    state.begin_request("session", _history_plan(), chunk_tokens=4)
-    own = ("session", 0, 1, 0)
-    other = ("other", 0, 1, 0)
-    cache.allocate_version(own)
-    cache.allocate_version(other)
-    state.retain_history("session", [(0, 1, 0)])
-    manager.finish_request("session")
-    recv = _FailingRecvHandle(cache, own)
-    cache.transport._pending_recv[own] = ([recv], None, 0)
+    for owner in ("session", "other"):
+        state.begin_request(owner, _history_plan(), chunk_tokens=4, persist=True)
+    if not close:
+        manager.finish_request("session")
+    key = ("session", (0, 1, 0))
+    recv = _FailingRecvHandle(cache, key)
+    cache.transport._pending_recv[key] = ([recv], 0)
+    release = manager.close if close else lambda: manager.release_history("session")
     with pytest.raises(RuntimeError, match="receive incomplete"):
-        manager.release_history("session")
+        release()
     assert manager.histories["session"] is state
-    assert cache.has_version(own)
-    assert cache.has_version(other)
-    manager.release_history("session")
-    assert "session" not in manager.histories
-    assert not cache.has_version(own)
-    assert cache.has_version(other)
-
-
-def test_shared_manager_close_wait_failure_preserves_active_owners_for_retry():
-    cache = _cache()
-    manager = cache.cache_manager
-    state = NoisyKVState(cache)
-    state.begin_request("first", _history_plan(), chunk_tokens=4)
-    state.begin_request("other", _history_plan(), chunk_tokens=4)
-    own = ("first", 0, 1, 0)
-    other = ("other", 0, 1, 0)
-    cache.allocate_version(own)
-    cache.allocate_version(other)
-    recv = _FailingRecvHandle(cache, own)
-    cache.transport._pending_recv[own] = ([recv], None, 0)
-    with pytest.raises(RuntimeError, match="receive incomplete"):
-        manager.close()
-    assert set(manager.active_histories) == {"first", "other"}
-    assert cache.has_version(own)
-    assert cache.has_version(other)
+    assert key in cache.transport._pending_recv
+    assert set(manager.sequences) == {"session", "other"}
+    assert set(manager.active_histories) == ({"session", "other"} if close else {"other"})
+    release()
+    assert set(manager.sequences) == (set() if close else {"other"})
+    assert not cache.transport._pending_recv
     manager.close()
-    manager.close()
-    assert not manager.histories
-    assert not manager.active_histories
-    assert not cache.versions
-    assert all(len(free) == cache.capacity for free in cache.slot_policy.free)
-
-
-def test_shared_manager_binds_retained_noisy_history_to_the_new_invocation():
-    cache = _cache()
-    manager = cache.cache_manager
-    previous = NoisyKVState(cache)
-    previous.begin_request("session", _history_plan(), chunk_tokens=4)
-    version = ("session", 0, 1, 0)
-    cache.allocate_version(version)
-    previous.retain_history("session", [(0, 1, 0)])
-    manager.finish_request("session")
-    current = NoisyKVState(cache)
-    current.begin_request("session", _history_plan(), chunk_tokens=4)
-    assert manager.histories["session"] is current
-    assert manager.active_histories["session"] is current
-    assert cache.has_version(version)
-    manager.finish_request("session")
-    assert not current._plans
-    assert manager.histories["session"] is current
-    manager.release_history("session")
-    assert not cache.versions
-    assert not manager.histories
+    assert not manager.histories and not manager.active_histories
+    assert manager.native_manager.block_pool.get_num_free_blocks() == cache.capacity
 
 
 def test_paged_backend_stale_boundary_and_closed_rules():
@@ -291,7 +241,7 @@ class _FailingRecvHandle:
         self.failed = False
 
     def wait(self) -> None:
-        assert self._pool.has_version(self._slot)
+        assert self._slot[0] in self._pool.cache_manager.sequences
         if not self.failed:
             self.failed = True
             raise RuntimeError("receive incomplete")
@@ -345,7 +295,7 @@ def test_noisy_backend_publication_and_rank_ownership():
     with pytest.raises(RuntimeError, match="not prepared"):
         state.publish((task,))
     state.finish_request("owner")
-    assert not cache.versions
+    assert not cache.cache_manager.sequences
 
 
 def test_shared_cache_new_state_continuation_reads_and_replaces_history():
@@ -360,29 +310,18 @@ def test_shared_cache_new_state_continuation_reads_and_replaces_history():
         kv_history_chunks=1,
     )
     plan = build_cell_plan(initial)
-    history = (0, 1, 0)
-    first.begin_request("session", plan, chunk_tokens=4, retain=[history])
+    first.begin_request("session", plan, chunk_tokens=4, persist=True)
     for slot in range(plan.num_slots):
         cell = plan.task(slot, 0)
         if cell is not None:
             _forward(first, (("session", cell),))
-        first.evict(slot)
     first.finish_request("session")
     continuation = NoisyKVState(cache)
-    assert continuation._retain is first._retain is cache._retained_history
-    following = CellSchedule(
-        chunks=1,
-        num_denoise_steps=1,
-        step_replicas=1,
-        layer_groups=1,
-        ordering=Ordering.SELF_FORCING,
-        kv_history_chunks=1,
-        chunk_base=1,
-    )
+    table = cache.policy("session").block_ids
+    following = replace(initial, chunk_base=1)
     prior = expected_prior_cells(following)
-    assert prior == prior_history_in_pool(cache, "session", chunk_base=1)
     next_plan = build_cell_plan(following, prior_history=prior)
-    continuation.begin_request("session", next_plan, chunk_tokens=4, retain=[(1, 1, 0)])
+    continuation.begin_request("session", next_plan, chunk_tokens=4, persist=True)
     with pytest.raises(RuntimeError, match="another state"):
         first.end_request("session")
     with pytest.raises(RuntimeError, match="Finish"):
@@ -393,32 +332,13 @@ def test_shared_cache_new_state_continuation_reads_and_replaces_history():
         cell = next_plan.task(slot, 0)
         if cell is not None:
             _forward(continuation, (("session", cell),))
-        continuation.evict(slot)
     continuation.finish_request("session")
-    assert not cache.has_version(("session", *history))
-    assert cache.has_version(("session", 1, 1, 0))
-    NoisyKVState(cache).release_history("session")
-    assert not cache.versions and not cache._retained_history
-    assert not cache.cache_manager.histories
-
-
-def test_noisy_release_preserves_other_session_and_retryable_receive():
-    cache = _cache()
-    state = NoisyKVState(cache)
-    state.begin_request("A", _history_plan(), chunk_tokens=4)
-    own, other = ("A", 0, 0, 0), ("B", 0, 0, 0)
-    cache.allocate_version(own)
-    cache.allocate_version(other)
-    state.retain_history("A", [(0, 0, 0)])
-    state.finish_request("A")
-
-    cache.transport._pending_recv[own] = ([_FailingRecvHandle(cache, own)], None, 0)
-    with pytest.raises(RuntimeError, match="receive incomplete"):
-        NoisyKVState(cache).release_history("A")
-    assert own in cache.transport._pending_recv
-    assert cache.has_version(own) and "A" in cache._retained_history
-    NoisyKVState(cache).release_history("A")
-    assert not cache.has_version(own) and cache.has_version(other)
+    assert cache.policy("session").block_ids == table
+    assert cache.cache_manager.histories["session"] is continuation
+    with pytest.raises(RuntimeError, match="another state"):
+        first.release_history("session")
+    cache.release_session("session")
+    assert not cache.cache_manager.sequences and not cache.cache_manager.histories
 
 
 @pytest.mark.parametrize("length", [-4, 0, 3, 16])
@@ -427,40 +347,17 @@ def test_noisy_invalid_lengths_do_not_admit_owner(length):
     state = NoisyKVState(cache)
     with pytest.raises(ValueError, match="chunk_tokens"):
         state.begin_request("owner", _history_plan(), chunk_tokens=length)
-    assert not cache._active_states and not cache.versions
-
-
-def test_noisy_eviction_obeys_computation_consumer_and_history_gates():
-    cache = _cache()
-    state = NoisyKVState(cache)
-    plan = _history_plan()
-    state.begin_request("owner", plan, chunk_tokens=4, t0=10)
-    cell = next(plan.task(slot, 0) for slot in range(plan.num_slots) if plan.task(slot, 0) is not None)
-    key = ("owner", *cell)
-    _forward(state, (("owner", cell),))
-    completed = state._completion_global["owner"][cell]
-    last = state._last_use_global["owner"][cell]
-    state.evict(completed - 1)
-    assert cache.has_version(key)
-    state.evict(last - 1)
-    assert cache.has_version(key)
-    state.retain_history("owner", [cell])
-    state.evict(last)
-    assert cache.has_version(key)
-    state.finish_request("owner")
-    assert cache.has_version(key)
-    NoisyKVState(cache).release_history("owner")
-    assert not cache.has_version(key)
+    assert not cache.cache_manager.active_histories and not cache.cache_manager.sequences
 
 
 def test_noisy_cache_release_session_owns_active_state_cleanup():
     cache = _cache()
     state = NoisyKVState(cache)
     plan = _history_plan()
-    state.begin_request("session", plan, chunk_tokens=4)
+    state.begin_request("session", plan, chunk_tokens=4, persist=True)
     cell = next(plan_cell for plan_cell in (plan.task(0, 0),) if plan_cell is not None)
     # A real prepared allocation makes the public cache operation observable.
     state.prepare((("session", cell),))
     cache.release_session("session")
-    assert "session" not in cache._active_states
-    assert not any(key[0] == "session" for key in cache.versions)
+    assert "session" not in cache.cache_manager.active_histories
+    assert "session" not in cache.cache_manager.sequences

@@ -37,13 +37,11 @@ from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, WorkerW
 from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 from vllm_omni.experimental.ar_diffusion.engine import AR_DIFFUSION_MODEL_RUNNER_CLS, ARDiffusionEngine
 from vllm_omni.experimental.ar_diffusion.kv_cache.grants import (
-    CellDemand,
     KVExecutionRequest,
     KVGrantScheduler,
-    KVResidency,
+    RingDemand,
 )
-from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVState, clean_history_cells
-from vllm_omni.experimental.ar_diffusion.request_binding import KVRequestBinding
+from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVPolicy, NoisyKVState
 from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -99,9 +97,9 @@ def test_scheduler_window_grant_crosses_process_boundary():
         result, pages = executor.submit(_window_worker, output).result(timeout=90)
     assert pages[0] == grant.block_ids[-1]
     assert set(pages) == set(grant.block_ids)
-    assert len(result.resident.pages) == 2
+    assert len(result.resident) == 2
     scheduler.finish([result])
-    assert scheduler.pools[0].held == result.resident.pages
+    assert scheduler.pools[0].held == result.resident
 
 
 def test_grant_failure_rollback_and_stale_replay():
@@ -128,42 +126,36 @@ def test_grant_failure_rollback_and_stale_replay():
     with pytest.raises(RuntimeError, match="Stale"):
         scheduler.finish([failed, failed])
     with pytest.raises(RuntimeError, match="outside"):
-        scheduler.finish([failed, replace(failed, rank=1, resident=KVResidency(frozenset({999})))])
+        scheduler.finish([failed, replace(failed, rank=1, resident=frozenset({999}))])
     assert not scheduler.finish([failed, replace(failed, rank=1)])
     assert not scheduler.pending
     assert not any(pool.held for pool in scheduler.pools)
 
 
-def test_noisy_serial_admission_reuses_slots_within_one_grant():
-    cache = _cache(layer_groups=1, max_batch_size=1, max_chunk_tokens=4)
-    config = replace(cache.cache_manager.native_manager.kv_cache_config, num_blocks=1)
-    schedule = CellSchedule(1, 1, 1, 1, Ordering.SELF_FORCING, 0, blocks=1, blocks_per_rank=1)
-    bindings = (
-        KVRequestBinding("first", False, False, False, 0),
-        KVRequestBinding("second", False, False, False, 0),
-    )
-    output = DiffusionSchedulerOutput(
-        0,
-        [],
-        CachedRequestData(["first", "second"]),
-        set(),
-        2,
-        0,
-    )
-    request = KVExecutionRequest(
-        config,
-        KVResidency(),
-        CellDemand(0, 0, 2, 4, tuple((binding, schedule) for binding in bindings), max_batch_size=1),
-        owners=("first", "second"),
-    )
-
+def test_noisy_serial_admission_reuses_blocks_within_one_grant():
+    runner = object.__new__(ARDiffusionModelRunner)
+    runner.noisy_kv_cache = cache = _cache()
+    runner._grant_generation = 0
+    config = replace(cache.cache_manager.native_manager.kv_cache_config, num_blocks=2)
+    plan = build_cell_plan(CellSchedule(1, 1, 1, 1, Ordering.SELF_FORCING, 0, blocks=1, blocks_per_rank=1))
+    owners = ("first", "second")
+    output = DiffusionSchedulerOutput(0, [], CachedRequestData(list(owners)), set(), 2, 0)
+    request = KVExecutionRequest(config, frozenset(), RingDemand(0, (1, 1), max_batch_size=1), owners)
     scheduler = KVGrantScheduler(1)
     scheduler.reserve(output, [request])
-
-    starts = output.kv_block_grants[0].version_starts
-    first_starts = {start for key, start in starts.items() if key[0] == "first"}
-    second_starts = {start for key, start in starts.items() if key[0] == "second"}
-    assert first_starts == second_starts == {0}
+    grant = output.kv_block_grants[0]
+    assert grant.block_ids == (1,)
+    state = NoisyKVState(cache)
+    with runner.bind_kv_grant(grant, 0, owners):
+        for owner in owners:
+            state.begin_request(owner, plan, chunk_tokens=4)
+            assert cache.policy(owner).block_ids == grant.block_ids
+            with pytest.raises(RuntimeError, match="grant exhausted"):
+                state.begin_request("extra", plan, chunk_tokens=4)
+            assert "extra" not in cache.cache_manager.sequences
+            state.finish_request(owner)
+    assert scheduler.finish([runner.kv_execution_result(0, grant.generation)])
+    assert not scheduler.pools[0].held
 
 
 @pytest.mark.parametrize(
@@ -171,18 +163,17 @@ def test_noisy_serial_admission_reuses_slots_within_one_grant():
 )
 def test_noisy_grants_cover_cell_writes_and_remote_receives(ordering, replicas):
     schedule = CellSchedule(16, 2, replicas, 1, ordering, 3, blocks=2, blocks_per_rank=2)
-    binding = KVRequestBinding("session", False, False, False, 0)
     plan = build_cell_plan(schedule)
     scheduler = KVGrantScheduler(replicas)
     output = _wave()
-    caches = [_cache(layer_groups=1, step_replicas=replicas, max_chunk_tokens=8) for _ in range(replicas)]
+    caches = [_cache(max_chunk_tokens=8) for _ in range(replicas)]
     requests = [
         KVExecutionRequest(
             cache.cache_manager.native_manager.kv_cache_config,
-            KVResidency(),
-            CellDemand(rank, 0, 2, 8, ((binding, schedule),)),
+            frozenset(),
+            RingDemand(0, (NoisyKVPolicy.required_blocks(schedule),), 1),
         )
-        for rank, cache in enumerate(caches)
+        for cache in caches
     ]
     scheduler.reserve(output, requests)
     reports = []
@@ -192,29 +183,31 @@ def test_noisy_grants_cover_cell_writes_and_remote_receives(ordering, replicas):
         runner._grant_generation = 0
         state = NoisyKVState(cache)
         state.bind_rank(rank, None)
-        state.begin_request("session", plan, chunk_tokens=8)
         grant = output.kv_block_grants[rank]
+        grant = replace(grant, block_ids=grant.block_ids[::-1])
         with runner.bind_kv_grant(grant, rank, ("session",)):
-            with pytest.raises(RuntimeError, match="Missing"):
-                cache.allocate_version(("other", 0, 0, 0))
+            state.begin_request("session", plan, chunk_tokens=8)
+            policy = cache.policy("session")
+            assert policy.block_ids == grant.block_ids
             for tick in range(PRIOR_HANDOFF_SLOT, plan.num_slots):
                 task = plan.task(tick, rank)
                 if task is not None:
                     tasks = (("session", task),)
                     view = state.prepare(tasks)[0][0]
-                    assert view.video_slots[0].item() == grant.version_starts[("session", *task)] * 4
+                    assert view.video_slots[0].item() == policy.block_id(task) * 8
                     state.publish(tasks)
                 for transfer in plan.transfers(tick):
                     if transfer.dst == rank:
-                        key = ("session", *transfer.version)
-                        assert cache.allocate_version(key)[0] == grant.version_starts[key]
-                state.evict(tick)
+                        key, _ = cache.chunk_views("session", transfer.version)
+                        block = policy.block_id(transfer.version)
+                        assert block in grant.block_ids
+                        assert key.data_ptr() == cache.blocks.key_pools[transfer.version[2]][block * 8].data_ptr()
             state.finish_request("session")
         reports.append(runner.kv_execution_result(rank, grant.generation))
-        assert cache.slot_policy.granted_starts is None
-        assert not cache.versions
+        assert cache.cache_manager.native_manager.coordinator.single_type_managers[0].granted_blocks is None
+        assert not cache.cache_manager.sequences
     scheduler.finish(reports)
-    assert all(not pool.slots.keys for pool in scheduler.pools)
+    assert all(not pool.held for pool in scheduler.pools)
 
 
 def test_segment_grants_reuse_only_retired_pages():
@@ -339,7 +332,7 @@ def test_completion_rpc_retry_fences_the_previous_grant(monkeypatch):
 
 def test_noisy_batch_grants_follow_pipeline_schedules_and_retained_history():
     runner = object.__new__(ARDiffusionModelRunner)
-    runner.noisy_kv_cache = cache = _cache(layer_groups=1, max_batch_size=2)
+    runner.noisy_kv_cache = cache = _cache(max_batch_size=2)
     runner.kv_cache_manager = cache.cache_manager
     runner.pipeline = _bare_pipeline(history=2)
     runner.pipeline.transformer = SimpleNamespace(num_layers=2, local_num_layers=2)
@@ -354,8 +347,7 @@ def test_noisy_batch_grants_follow_pipeline_schedules_and_retained_history():
         for item in output.scheduled_new_reqs:
             binding, schedule = runner.pipeline.ar_diffusion_kv_schedule(item.req)
             plan = build_cell_plan(schedule, prior_history=expected_prior_cells(schedule))
-            keep = clean_history_cells(schedule, num_blocks=2)
-            views.begin_request(binding.owner, plan, chunk_tokens=4, retain=keep)
+            views.begin_request(binding.owner, plan, chunk_tokens=4, persist=True)
             active.append((binding.owner, plan))
         for tick in range(max(plan.num_slots for _, plan in active)):
             tasks = tuple((owner, cell) for owner, plan in active if (cell := plan.task(tick, 0)) is not None)
@@ -365,7 +357,6 @@ def test_noisy_batch_grants_follow_pipeline_schedules_and_retained_history():
             for owner, plan in active:
                 if tick + 1 == plan.num_slots:
                     views.finish_request(owner)
-            views.evict(tick)
         return BatchRunnerOutput.from_list(
             [RunnerOutput(rid, None, True, DiffusionOutput()) for rid in output.scheduled_request_ids]
         )
@@ -377,7 +368,7 @@ def test_noisy_batch_grants_follow_pipeline_schedules_and_retained_history():
             item.req.sampling_params.extra_args = dict(item.req.sampling_params.extra_args, session_id=item.request_id)
         assert "ignored_tensor" not in scheduler.probe(output).scheduled_new_reqs[0].req.sampling_params.extra_args
         engine.execute_fn(output)
-        assert len(cache.versions) == 2 * 2 * 2
-        assert cache.slot_policy.keys == scheduler.pools[0].slots.keys
-        assert all(key[1] in (base + 2, base + 3) for key in cache.versions)
-        assert cache.slot_policy.granted_starts is None
+        assert len(output.kv_block_grants[0].block_ids) == (6 if base == 0 else 0)
+        assert len(scheduler.pools[0].held) == 6
+        assert scheduler.pools[0].held == runner._kv_residency()
+        assert cache.cache_manager.native_manager.coordinator.single_type_managers[0].granted_blocks is None

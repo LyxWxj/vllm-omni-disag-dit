@@ -234,7 +234,6 @@ def test_executor_runs_all_slots_r1():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=1,
     )
     kv = NoisyKVState(cache)
@@ -247,7 +246,7 @@ def test_executor_runs_all_slots_r1():
     run_cell_pipeline(ctx=ctx, members={item.req: adapter for item in (*ctx.inflight, *ctx.pending)})
     assert adapter.calls
     assert not ctx.inflight
-    assert kv.resident_versions == 0
+    assert not kv.cache.cache_manager.sequences
 
 
 def test_mixed_chunk_tokens_refused_while_inflight():
@@ -272,7 +271,6 @@ def test_mixed_chunk_tokens_refused_while_inflight():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=2,
     )
     ctx = ARDiffusionCellContext(
@@ -305,7 +303,6 @@ def test_continuous_batch_two_requests_same_tokens():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=2,
     )
     ctx = ARDiffusionCellContext(
@@ -344,7 +341,6 @@ def test_executor_releases_versions_when_forward_raises():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=1,
     )
     kv = NoisyKVState(cache)
@@ -360,7 +356,7 @@ def test_executor_releases_versions_when_forward_raises():
 
     assert not ctx.inflight
     assert not ctx.pending
-    assert len(cache.versions) == 0
+    assert not cache.cache_manager.sequences
 
 
 @pytest.mark.parametrize("groups", [1, 2])
@@ -412,7 +408,6 @@ def test_sink_bootstrap_requests_are_admitted_sequentially():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=2,
     )
     ctx = ARDiffusionCellContext(
@@ -450,7 +445,6 @@ def test_same_rank_clean_receives_final_latent_without_adapter_cache():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=1,
     )
     ctx = ARDiffusionCellContext(
@@ -462,7 +456,7 @@ def test_same_rank_clean_receives_final_latent_without_adapter_cache():
     adapter = _StatelessAdapter()
     run_cell_pipeline(ctx=ctx, members={item.req: adapter for item in (*ctx.inflight, *ctx.pending)})
     assert not ctx.inflight
-    assert ctx.kv.resident_versions == 0
+    assert not ctx.kv.cache.cache_manager.sequences
 
 
 def test_run_slot_batches_uses_per_request_stash_rows():
@@ -534,7 +528,6 @@ def test_mixed_latent_geometry_same_slot_retains_shapes():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=2,
     )
     ctx = ARDiffusionCellContext(
@@ -678,7 +671,6 @@ def test_executor_preserves_mid_group_hidden_beside_boundary_member():
     )
 
     kv = MagicMock()
-    kv.uses_comm_stream = False
     kv.prepare.side_effect = lambda tasks: [[None] for _ in tasks]
     ctx = ARDiffusionCellContext(spec=CellRunSpec(CellTopology(1, 2), rank=0, max_batch_size=2), kv=kv)
     ctx.inflight = [

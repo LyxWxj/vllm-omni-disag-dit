@@ -18,9 +18,7 @@ from vllm_omni.diffusion.diffusion_kv.metadata import (
     DiffusionKVSequenceMetadata,
 )
 from vllm_omni.diffusion.diffusion_kv.policy import (
-    BlockOwner,
     BlockTable,
-    DiffusionKVAllocationPolicy,
     DiffusionKVHistory,
     DiffusionKVSequence,
     NativeSequenceKVPolicy,
@@ -41,7 +39,7 @@ class DiffusionKVCacheManager:
         self,
         kv_cache_config: KVCacheConfig,
         *,
-        allocation_policy: DiffusionKVAllocationPolicy | None = None,
+        allocation_policy: NativeSequenceKVPolicy | None = None,
         max_model_len: int | None = None,
         scheduler_block_size: int | None = None,
         hash_block_size: int | None = None,
@@ -75,9 +73,6 @@ class DiffusionKVCacheManager:
             enable_caching=enable_prefix_caching,
         )
         self._allocation_policy = allocation_policy or NativeSequenceKVPolicy()
-        if enable_prefix_caching and not self._allocation_policy.supports_request_reservations:
-            raise ValueError("Prefix caching requires native sequence blocks")
-        self._allocation_policy.bind(self.native_manager)
         self.max_model_len = max_model_len
         self.hash_block_size = hash_block_size
         self._empty_pool_num_free_blocks = self.native_manager.block_pool.get_num_free_blocks()
@@ -85,7 +80,6 @@ class DiffusionKVCacheManager:
     def register_sequence(self, sequence: DiffusionKVSequence) -> None:
         if sequence.request_id in self.sequences:
             raise ValueError(f"Diffusion KV request ID {sequence.request_id!r} is already active")
-        self._allocation_policy.validate_owner(sequence)
         self.sequences[sequence.request_id] = sequence
 
     def require_current_sequence(self, sequence: DiffusionKVSequence) -> None:
@@ -93,14 +87,9 @@ class DiffusionKVCacheManager:
         if self.sequences.get(sequence.request_id) is not sequence:
             raise RuntimeError(f"Diffusion KV request {sequence.request_id!r} has no matching active adapter")
 
-    def _validate_owner(self, owner: BlockOwner) -> None:
-        if not isinstance(owner, tuple):
-            self.require_current_sequence(owner)
-        self._allocation_policy.validate_owner(owner)
-
     def allocate(
         self,
-        owner: BlockOwner,
+        owner: DiffusionKVSequence,
         num_tokens: int,
         *,
         prefix: tuple[KVCacheBlocks, int] | None = None,
@@ -108,23 +97,18 @@ class DiffusionKVCacheManager:
         """Reserve a writable span. False signals temporary pool pressure."""
         if num_tokens <= 0:
             raise ValueError(f"num_tokens must be positive, got {num_tokens}")
-        self._validate_owner(owner)
-        return self._allocation_policy.allocate(owner, num_tokens, prefix=prefix)
+        self.require_current_sequence(owner)
+        return self._allocation_policy.allocate(self.native_manager, owner, num_tokens, prefix=prefix)
 
-    def block_ids(self, owner: BlockOwner) -> BlockTable:
+    def block_ids(self, owner: DiffusionKVSequence) -> BlockTable:
         """Return the owner's physical block IDs, grouped in attention order."""
-        self._validate_owner(owner)
-        return self._allocation_policy.block_ids(owner)
+        self.require_current_sequence(owner)
+        return self._allocation_policy.block_ids(self.native_manager, owner)
 
-    def release(self, owner: BlockOwner) -> None:
-        self._validate_owner(owner)
-        sequence_id = self._allocation_policy.release(owner)
-        if sequence_id is not None:
-            del self.sequences[sequence_id]
-
-    def owner_layer(self, owner: BlockOwner) -> int:
-        """Return the storage layer assigned to a version-slot owner."""
-        return self._allocation_policy.owner_layer(owner)
+    def release(self, owner: DiffusionKVSequence) -> None:
+        self.require_current_sequence(owner)
+        self._allocation_policy.release(self.native_manager, owner)
+        del self.sequences[owner.request_id]
 
     def get_or_create_history(
         self,
@@ -280,8 +264,6 @@ class DiffusionKVCacheManager:
     ) -> DiffusionKVMetadata | None:
         """Reserve all CFG sequences or roll back the complete public request."""
 
-        if not self._allocation_policy.supports_request_reservations:
-            raise RuntimeError("This diffusion KV manager uses version slots")
         native = self.native_manager
         if not public_request_id:
             raise ValueError("public_request_id must be non-empty")
@@ -413,4 +395,3 @@ class DiffusionKVCacheManager:
             self.release_history(owner)
         for sequence in tuple(self.sequences.values()):
             self.release(sequence)
-        self._allocation_policy.close()

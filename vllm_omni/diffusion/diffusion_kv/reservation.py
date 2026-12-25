@@ -5,21 +5,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-
-from vllm_omni.diffusion.diffusion_kv.policy import VersionKey
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
 class DiffusionKVBlockGrant:
-    """One rank's writable pages for a serialized scheduler wave.
-
-    Window and segment writers consume ordered page IDs. A version writer
-    receives the first block of each contiguous layer-local slot.
-    """
+    """One rank's writable pages for a serialized scheduler wave."""
 
     rank: int
     generation: int
     request_ids: tuple[str, ...]
     block_ids: tuple[int, ...] = ()
-    version_starts: dict[VersionKey, int] = field(default_factory=dict)
