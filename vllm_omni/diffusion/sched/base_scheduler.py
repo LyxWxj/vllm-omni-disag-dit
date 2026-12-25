@@ -36,6 +36,7 @@ from vllm_omni.diffusion.diffusion_kv.kv_connector import (
 )
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
+from vllm_omni.diffusion.diffusion_kv.streaming import StreamingKVAllocation, StreamingKVConfig
 from vllm_omni.diffusion.mixfusion.request import relax_step_batch_key
 from vllm_omni.diffusion.registry import supports_mixfusion
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -99,6 +100,7 @@ class BaseScheduler(ABC):
         self.max_num_running_reqs: int = 1
         self._prefetch_enabled: bool = False
         self._diffusion_kv_manager: DiffusionKVCacheManager | None = None
+        self.streaming_kv: StreamingKVAllocation | None = None
         self._execution_kv_managers: list[DiffusionKVCacheManager] = []
         self._kv_connector: KVConnectorBase_V1 | None = None
         self._kv_transfer_request_ids: set[str] = set()
@@ -219,6 +221,15 @@ class BaseScheduler(ABC):
         self._waiting.append(request_id)
         logger.debug("%s add_request: %s (waiting=%d)", self.__class__.__name__, request_id, len(self._waiting))
         return request_id
+
+    def initialize_streaming_kv(self, specs: Sequence[StreamingKVConfig]) -> None:
+        if not specs or (self.od_config is not None and len(specs) != (self.od_config.num_gpus or 1)):
+            raise ValueError("Missing rank-local KV configuration")
+        if self._diffusion_kv_manager is not None:
+            raise ValueError("Streaming and native KV cannot own the same stage")
+        if self.streaming_kv is not None:
+            self.streaming_kv.close()
+        self.streaming_kv = StreamingKVAllocation(specs)
 
     def schedule(self) -> DiffusionSchedulerOutput:
         scheduled_new_reqs: list[NewRequestData] = []
@@ -378,6 +389,24 @@ class BaseScheduler(ABC):
         # diffusion Scheduler is a consumer (a delayed free raises), so receives
         # are its only in-flight transfers; without a connector none exist.
         scheduler_output.has_pending_kv_transfers = self._has_pending_kv_transfers()
+
+        if self.streaming_kv is not None:
+            try:
+                self.streaming_kv.schedule(scheduler_output)
+            except (ValueError, TypeError) as exc:
+                # Fail this admission without terminating the engine or touching history.
+                ids = scheduler_output.scheduled_request_ids
+                self._finish_requests(
+                    {rid: DiffusionRequestStatus.FINISHED_ERROR for rid in ids}, {rid: str(exc) for rid in ids}
+                )
+                scheduler_output = DiffusionSchedulerOutput(
+                    self._step_id,
+                    [],
+                    CachedRequestData.make_empty(),
+                    set(self._finished_req_ids),
+                    len(self._running),
+                    len(self._waiting),
+                )
 
         # update after schedule
         self._step_id += 1
@@ -670,6 +699,9 @@ class BaseScheduler(ABC):
 
         shutdown_kv_connector(scheduler_connector=self._kv_connector)
         self._kv_connector = None
+        if self.streaming_kv is not None:
+            self.streaming_kv.close()
+            self.streaming_kv = None
         for manager in self._execution_kv_managers:
             manager.close()
         self._execution_kv_managers.clear()

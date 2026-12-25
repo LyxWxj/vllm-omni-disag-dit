@@ -16,6 +16,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, ClassVar
 
@@ -67,6 +68,112 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
 from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
 
 logger = init_logger(__name__)
+
+
+@dataclass(frozen=True)
+class CausVidKVPlanner:
+    """Serializable topology and defaults shared by admission and Cell execution."""
+
+    _default_shift: float
+    _default_denoise: int
+    max_history_chunks: int
+    step_replicas: int
+    layer_groups: int
+    streaming: bool
+    num_layers: int
+    local_num_layers: int
+
+    def resolve(self, req: OmniDiffusionRequest, chunk_base: int, same_step_session: bool):
+        sp = req.sampling_params
+        extra = dict(sp.extra_args or {}) if sp is not None else {}
+        if "shift" not in extra:
+            extra["shift"] = self._default_shift
+        chunks = int(extra.get("num_chunks", extra.get("chunks", 2)))
+        # User-provided steps only (do not treat model defaults as explicit).
+        explicit_denoise = extra.get("num_inference_steps")
+        if explicit_denoise is None:
+            explicit_denoise = extra.get("num_denoise_steps")
+        if explicit_denoise is None:
+            explicit_denoise = getattr(sp, "num_inference_steps", None) if sp is not None else None
+        denoise = self._default_denoise if explicit_denoise is None else int(explicit_denoise)
+        if denoise < 1:
+            raise ValueError(f"num_denoise_steps must be positive, got {denoise}")
+        if "kv_history_chunks" in extra:
+            history = int(extra.get("kv_history_chunks") or 0)
+        else:
+            # Default the history window from model max_history_chunks (H is
+            # free — an explicit 0 is respected on every topology).
+            history = int(self.max_history_chunks or 0)
+        # Topology-derived default: each CausVid topology maps to exactly one
+        # ordering (S=1 → self_forcing layer PP; S>1 → latest_kv vertical).
+        default_schedule = "self_forcing" if self.step_replicas == 1 else "latest_kv"
+        schedule_name = str(extra.get("cell_schedule", default_schedule)).strip().lower().replace("-", "_")
+        if schedule_name in ("", "self_forcing"):
+            ordering = Ordering.SELF_FORCING
+        elif schedule_name == "latest_kv":
+            ordering = Ordering.LATEST_KV
+        elif schedule_name == "same_step":
+            ordering = Ordering.SAME_STEP
+        else:
+            raise ValueError(
+                f"CausVidWan cell_schedule must be 'self_forcing', 'latest_kv' or 'same_step', got {schedule_name!r}"
+            )
+        step_replicas = self.step_replicas
+        if ordering is Ordering.SELF_FORCING and step_replicas > 1:
+            # Self-Forcing is single-replica (paper semantics, layer PP);
+            # vertical step replicas are the Latest-KV topology.
+            raise ValueError(
+                f"self_forcing requires step_replicas=1 (layer PP), got {step_replicas}; "
+                "vertical step replicas use cell_schedule: latest_kv"
+            )
+        if ordering is Ordering.LATEST_KV and step_replicas == 1:
+            # Latest-KV is the vertical clean-history topology (S=D+1);
+            # the S=1 layer-PP schedule is self_forcing.
+            raise ValueError(
+                f"latest_kv requires step_replicas=D+1 ({denoise + 1}) for clean history, "
+                "got 1; step_replicas=1 layer PP uses cell_schedule: self_forcing"
+            )
+        # Same-Step is the S=D vertical placement (one replica per denoise step);
+        # Latest-KV is S=D+1 (one extra clean replica).
+        if ordering is Ordering.SAME_STEP:
+            if step_replicas != denoise:
+                raise ValueError(
+                    f"same_step requires step_replicas=D ({denoise}) so every denoise step owns a "
+                    f"replica, got {step_replicas}"
+                )
+        elif step_replicas not in (1, denoise + 1):
+            if explicit_denoise is not None:
+                raise ValueError(f"step_replicas must be 1 or D+1 ({denoise + 1}), got {step_replicas}")
+            # S>=2 here (S=1 is always in the set above); infer D = S-1 → S = D+1.
+            denoise = step_replicas - 1
+        extra["num_denoise_steps"] = denoise
+        async_chunk_decode = self.streaming or bool(extra.get("async_chunk_decode", False))
+        if step_replicas == 1 and self.layer_groups > 1 and async_chunk_decode:
+            # Intentional hard fail (no sync-decode fallback): streaming always
+            # drives async_chunk_decode, finish rank is G-1, and only pp_rank 0
+            # owns the VAE. Layer PP has no remote source_rank path. S=1 with
+            # G=1 (single rank) stays the valid local streaming decode.
+            raise ValueError(
+                "streaming_output / async_chunk_decode require a vertical topology "
+                "or a single-rank layer PP; S=1 with layer_groups>1 has no VAE on "
+                "its finish rank (no sync mid-request decode fallback). Disable "
+                "streaming_output and async_chunk_decode for this topology."
+            )
+        num_blocks = self.num_layers
+        local_blocks = self.local_num_layers
+        schedule = CellSchedule(
+            chunks=chunks,
+            num_denoise_steps=denoise,
+            step_replicas=step_replicas,
+            layer_groups=self.layer_groups,
+            ordering=ordering,
+            kv_history_chunks=history,
+            blocks=num_blocks if num_blocks > 0 else None,
+            blocks_per_rank=local_blocks if local_blocks > 0 else None,
+            chunk_base=chunk_base,
+            same_step_session=same_step_session,
+        )
+        return schedule, extra, denoise
 
 
 def _record_chunk_timeline(
@@ -420,97 +527,20 @@ class CausVidWanPipeline(nn.Module):
         schedule, _, _ = self._schedule_for(req, binding.chunk_base, binding.persist)
         return binding, schedule
 
-    def _schedule_for(self, req: OmniDiffusionRequest, chunk_base: int, same_step_session: bool):
-        sp = req.sampling_params
-        extra = dict(sp.extra_args or {}) if sp is not None else {}
-        if "shift" not in extra:
-            extra["shift"] = self._default_shift
-        chunks = int(extra.get("num_chunks", extra.get("chunks", 2)))
-        # User-provided steps only (do not treat model defaults as explicit).
-        explicit_denoise = extra.get("num_inference_steps")
-        if explicit_denoise is None:
-            explicit_denoise = extra.get("num_denoise_steps")
-        if explicit_denoise is None:
-            explicit_denoise = getattr(sp, "num_inference_steps", None) if sp is not None else None
-        denoise = self._default_denoise if explicit_denoise is None else int(explicit_denoise)
-        if denoise < 1:
-            raise ValueError(f"num_denoise_steps must be positive, got {denoise}")
-        if "kv_history_chunks" in extra:
-            history = int(extra.get("kv_history_chunks") or 0)
-        else:
-            # Default the history window from model max_history_chunks (H is
-            # free — an explicit 0 is respected on every topology).
-            history = int(self.max_history_chunks or 0)
-        # Topology-derived default: each CausVid topology maps to exactly one
-        # ordering (S=1 → self_forcing layer PP; S>1 → latest_kv vertical).
-        default_schedule = "self_forcing" if self.step_replicas == 1 else "latest_kv"
-        schedule_name = str(extra.get("cell_schedule", default_schedule)).strip().lower().replace("-", "_")
-        if schedule_name in ("", "self_forcing"):
-            ordering = Ordering.SELF_FORCING
-        elif schedule_name == "latest_kv":
-            ordering = Ordering.LATEST_KV
-        elif schedule_name == "same_step":
-            ordering = Ordering.SAME_STEP
-        else:
-            raise ValueError(
-                f"CausVidWan cell_schedule must be 'self_forcing', 'latest_kv' or 'same_step', got {schedule_name!r}"
-            )
-        step_replicas = self.step_replicas
-        if ordering is Ordering.SELF_FORCING and step_replicas > 1:
-            # Self-Forcing is single-replica (paper semantics, layer PP);
-            # vertical step replicas are the Latest-KV topology.
-            raise ValueError(
-                f"self_forcing requires step_replicas=1 (layer PP), got {step_replicas}; "
-                "vertical step replicas use cell_schedule: latest_kv"
-            )
-        if ordering is Ordering.LATEST_KV and step_replicas == 1:
-            # Latest-KV is the vertical clean-history topology (S=D+1);
-            # the S=1 layer-PP schedule is self_forcing.
-            raise ValueError(
-                f"latest_kv requires step_replicas=D+1 ({denoise + 1}) for clean history, "
-                "got 1; step_replicas=1 layer PP uses cell_schedule: self_forcing"
-            )
-        # Same-Step is the S=D vertical placement (one replica per denoise step);
-        # Latest-KV is S=D+1 (one extra clean replica).
-        if ordering is Ordering.SAME_STEP:
-            if step_replicas != denoise:
-                raise ValueError(
-                    f"same_step requires step_replicas=D ({denoise}) so every denoise step owns a "
-                    f"replica, got {step_replicas}"
-                )
-        elif step_replicas not in (1, denoise + 1):
-            if explicit_denoise is not None:
-                raise ValueError(f"step_replicas must be 1 or D+1 ({denoise + 1}), got {step_replicas}")
-            # S>=2 here (S=1 is always in the set above); infer D = S-1 → S = D+1.
-            denoise = step_replicas - 1
-        extra["num_denoise_steps"] = denoise
-        async_chunk_decode = self._use_async_chunk_decode(extra)
-        if step_replicas == 1 and self.layer_groups > 1 and async_chunk_decode:
-            # Intentional hard fail (no sync-decode fallback): streaming always
-            # drives async_chunk_decode, finish rank is G-1, and only pp_rank 0
-            # owns the VAE. Layer PP has no remote source_rank path. S=1 with
-            # G=1 (single rank) stays the valid local streaming decode.
-            raise ValueError(
-                "streaming_output / async_chunk_decode require a vertical topology "
-                "or a single-rank layer PP; S=1 with layer_groups>1 has no VAE on "
-                "its finish rank (no sync mid-request decode fallback). Disable "
-                "streaming_output and async_chunk_decode for this topology."
-            )
-        num_blocks = int(getattr(self.transformer, "num_layers", 0) or 0)
-        local_blocks = int(getattr(self.transformer, "local_num_layers", 0) or 0)
-        schedule = CellSchedule(
-            chunks=chunks,
-            num_denoise_steps=denoise,
-            step_replicas=step_replicas,
-            layer_groups=self.layer_groups,
-            ordering=ordering,
-            kv_history_chunks=history,
-            blocks=num_blocks if num_blocks > 0 else None,
-            blocks_per_rank=local_blocks if local_blocks > 0 else None,
-            chunk_base=chunk_base,
-            same_step_session=same_step_session,
+    def ar_diffusion_kv_planner(self) -> CausVidKVPlanner:
+        return CausVidKVPlanner(
+            self._default_shift,
+            self._default_denoise,
+            self.max_history_chunks,
+            self.step_replicas,
+            self.layer_groups,
+            bool(getattr(getattr(self, "od_config", None), "streaming_output", False)),
+            int(getattr(self.transformer, "num_layers", 0) or 0),
+            int(getattr(self.transformer, "local_num_layers", 0) or 0),
         )
-        return schedule, extra, denoise
+
+    def _schedule_for(self, req: OmniDiffusionRequest, chunk_base: int, same_step_session: bool):
+        return self.ar_diffusion_kv_planner().resolve(req, chunk_base, same_step_session)
 
     def _decode_latents(self, latents: torch.Tensor) -> torch.Tensor:
         assert self.vae is not None

@@ -640,6 +640,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                             finished=True,
                             result=None,
                             async_output_id=result.async_output_id,
+                            kv_commits=result.kv_commits,
                         )
                     )
                 elif isinstance(result, DiffusionOutput):
@@ -722,6 +723,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                         finished=True,
                         result=None,
                         async_output_id=per_req_id,
+                        kv_commits=result.kv_commits,
                     )
                 )
             # The worker's background D2H/SHM thread can publish OUTPUT_READY

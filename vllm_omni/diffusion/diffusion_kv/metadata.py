@@ -57,6 +57,8 @@ class DiffusionKVMetadata:
     allocation_generation: int
     sequences: tuple[DiffusionKVSequenceMetadata, ...]
     contexts: tuple[DiffusionKVContextMetadata, ...] = ()
+    owner_id: str | None = None
+    retained_block_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -74,3 +76,14 @@ class DiffusionKVBatchMetadata:
                 raise ValueError(f"Missing KV metadata for rank {rank}")
             return self.by_rank[rank]
         return self.shared
+
+
+@dataclass(frozen=True)
+class DiffusionKVCommit:
+    """Rank-local pages still referenced after the Worker has drained a dispatch."""
+
+    request_id: str
+    allocation_generation: int
+    owner_id: str
+    block_ids: tuple[int, ...]
+    admitted: bool = True

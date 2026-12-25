@@ -91,6 +91,13 @@ Reset and LRU replacement can reuse the retiring session's pages after the
 Worker releases them. The Worker preserves history across typed admission
 rejections.
 
+NoisyKV discovers its rank geometry and serializable Cell planner at startup.
+The Scheduler reserves each ring in `schedule()` and retains its ordered page
+references across requests. Worker confirmations travel with the existing
+execution result, including the asynchronous compute-done envelope.
+`update_from_output()` validates every participating rank before retiring
+temporary references. Successful session cleanup retires persistent references.
+
 For NoisyKV, the ring and optional clean sink use one table across all
 layers and Planes. Concurrent sessions have separate tables. When ephemeral
 requests outnumber the in-flight limit, they share a reservation sized for

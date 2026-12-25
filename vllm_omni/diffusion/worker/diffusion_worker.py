@@ -56,7 +56,7 @@ from vllm_omni.diffusion.diffusion_kv.kv_connector import (
     init_worker_kv_connector,
     shutdown_kv_connector,
 )
-from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVBatchMetadata, DiffusionKVMetadata
+from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVBatchMetadata, DiffusionKVCommit, DiffusionKVMetadata
 from vllm_omni.diffusion.distributed.errors import DistributedExecutionError
 from vllm_omni.diffusion.distributed.parallel_state import (
     BorrowedWorld,
@@ -128,6 +128,7 @@ if TYPE_CHECKING:
     from vllm.config.logging import LogLevel
     from vllm.distributed.weight_transfer.base import WeightTransferEngine
 
+    from vllm_omni.diffusion.diffusion_kv.streaming import StreamingKVConfig
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
     from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerWorkerRegistry
     from vllm_omni.experimental.ar_diffusion.kv_cache.reservation import KVExecutionRequest
@@ -149,6 +150,8 @@ _REQUEST_CHUNK_EXECUTE_METHODS = frozenset({"execute_model", "execute_model_batc
 
 @runtime_checkable
 class _KVReservationRunner(Protocol):
+    def streaming_kv_config(self, dp_rank: int | None) -> StreamingKVConfig | None: ...
+    def kv_commits(self, metadata: dict[str, DiffusionKVMetadata]) -> dict[str, DiffusionKVCommit]: ...
     def kv_execution_request(self, output: DiffusionSchedulerOutput) -> KVExecutionRequest: ...
     def bind_diffusion_kv_metadata(
         self, metadata: dict[str, DiffusionKVMetadata], requests: Sequence[OmniDiffusionRequest]
@@ -974,6 +977,19 @@ class DiffusionWorker:
             raise RuntimeError("Model runner does not support Scheduler KV reservations")
         return runner
 
+    def get_streaming_kv_configs(self) -> list[StreamingKVConfig | None]:
+        def discover():
+            dp_rank = None
+            if uses_rank_local_dp_concurrency(self.od_config):
+                from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
+
+                dp_rank = get_data_parallel_rank()
+            return self._kv_reservation_runner().streaming_kv_config(dp_rank)
+
+        specs = _run_and_gather_rank_values("Streaming KV initialization", discover)
+        self._requires_execution_kv = all(spec is not None for spec in specs)
+        return specs
+
     def get_kv_execution_requests(self, output: DiffusionSchedulerOutput) -> list[KVExecutionRequest]:
         def demand():
             new_reqs = output.scheduled_new_reqs
@@ -992,7 +1008,8 @@ class DiffusionWorker:
         self,
         request: OmniDiffusionRequest | DiffusionSchedulerOutput,
         by_rank: tuple[dict[str, DiffusionKVMetadata], ...] = (),
-    ) -> Iterator[None]:
+    ) -> Iterator[list[dict[str, DiffusionKVCommit]]]:
+        commits = []
         if isinstance(request, DiffusionSchedulerOutput):
             batch = request.kv_metadata
             by_rank = batch.by_rank
@@ -1001,7 +1018,7 @@ class DiffusionWorker:
         if not by_rank:
             if getattr(self, "_requires_execution_kv", False):
                 raise RuntimeError("Missing Scheduler KV metadata")
-            yield
+            yield commits
             return
         if isinstance(request, DiffusionSchedulerOutput):
             requests = [item.req for item in request.scheduled_new_reqs]
@@ -1012,17 +1029,26 @@ class DiffusionWorker:
         metadata = batch.for_rank(self.rank)
         runner = self._kv_reservation_runner()
         succeeded = False
+        local_commit = {}
         try:
             if metadata.keys() != set(ids):
                 raise ValueError("Mismatched Scheduler KV request identity")
             with runner.bind_diffusion_kv_metadata(metadata, requests):
-                yield
+                yield commits
+            if any(m.owner_id is not None for m in metadata.values()):
+                local_commit = runner.kv_commits(metadata)
+
             succeeded = True
         finally:
+            if len(by_rank) == 1 and local_commit:
+                commits.append(local_commit)
             if len(by_rank) > 1:
                 # The executor may only read rank zero's reply. A partial commit
                 # must be discarded by its peers, independently for each DP request.
-                statuses = _all_gather_rank_values(succeeded)
+                reports = _all_gather_rank_values((succeeded, local_commit))
+                statuses = [report[0] for report in reports]
+                if local_commit:
+                    commits.extend(report[1] for report in reports)
                 if any(
                     ok != succeeded and peer.keys() == metadata.keys()
                     for ok, peer in zip(statuses, by_rank, strict=True)
@@ -1554,7 +1580,7 @@ class DiffusionWorker:
         else:
             request = req
 
-        with self._bind_scheduled_kv(request, kv_metadata_by_rank):
+        with self._bind_scheduled_kv(request, kv_metadata_by_rank) as commits:
             if self.lora_manager is not None:
                 try:
                     self.lora_manager.set_request_adapters(
@@ -1574,6 +1600,8 @@ class DiffusionWorker:
             if profiler:
                 profiler.step()
 
+        if commits:
+            output.kv_commits = tuple(commits)
         # Each primary rank returns its own output tagged with its DP rank
         # so the executor can match results to requests by dp_rank.
         # Non-primary ranks (SP/TP > 0) do not reply.
@@ -1589,7 +1617,7 @@ class DiffusionWorker:
     ) -> BatchRunnerOutput:
         """Batch forward: LoRA activate once, delegate to model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
-        with self._bind_scheduled_kv(scheduler_output):
+        with self._bind_scheduled_kv(scheduler_output) as commits:
             # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
             if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
                 sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
@@ -1606,13 +1634,15 @@ class DiffusionWorker:
                 output = self.model_runner.execute_model_batch(scheduler_output, od_config)
             if profiler:
                 profiler.step()
+        if commits:
+            output.kv_commits = tuple(commits)
         return output
 
     @_leases_vae_tile_submission
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
         """Execute one diffusion step by delegating to the model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
-        with self._bind_scheduled_kv(scheduler_output):
+        with self._bind_scheduled_kv(scheduler_output) as commits:
             self._activate_step_lora(scheduler_output)
             profiler = self._get_profiler()
             ctx = profiler.annotate_context_manager("diffusion_step") if profiler else nullcontext()
@@ -1631,6 +1661,8 @@ class DiffusionWorker:
                     self._step_lora_state.pop(request_id, None)
                 self._finish_flashinfer_tuning(list(scheduler_output.scheduled_request_ids), completed=False)
                 raise
+        if commits:
+            output.kv_commits = tuple(commits)
         # The runner owns model state; retire the worker's metadata before idle.
         finished_ids = []
         for request_id in scheduler_output.scheduled_request_ids:
@@ -2304,6 +2336,7 @@ class WorkerProc:
             self._async_output_queue.put((output, async_output_id, gpu_event))
             msg = AsyncDiffusionOutput(
                 kind=AsyncOutputKind.COMPUTE_DONE,
+                kv_commits=output.kv_commits,
                 rpc_id=rpc_id,
                 async_output_id=async_output_id,
             )

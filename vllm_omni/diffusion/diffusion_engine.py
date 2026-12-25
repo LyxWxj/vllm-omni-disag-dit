@@ -542,7 +542,15 @@ class DiffusionEngine:
         if isinstance(runner_path, str) and runner_path:
             runner_cls = resolve_obj_by_qualname(runner_path)
             if isinstance(runner_cls, type) and getattr(runner_cls, "uses_scheduler_kv_reservation", False):
-                self.execute_fn = partial(self._execute_with_kv_reservation, self.execute_fn)
+                specs = self.executor.collective_rpc(
+                    "get_streaming_kv_configs", unique_reply_rank=0, exec_all_ranks=True
+                )
+                if all(spec is None for spec in specs):
+                    self.execute_fn = partial(self._execute_with_kv_reservation, self.execute_fn)
+                elif any(spec is None for spec in specs):
+                    raise ValueError("Inconsistent streaming KV capabilities across ranks")
+                else:
+                    self.scheduler.initialize_streaming_kv(specs)
 
     def _execute_with_kv_reservation(
         self, execute: Callable[[DiffusionSchedulerOutput], BaseRunnerOutput], output: DiffusionSchedulerOutput
@@ -1288,6 +1296,7 @@ class DiffusionEngine:
                     kwargs=task.kwargs,
                     unique_reply_rank=task.unique_reply_rank,
                 )
+                self._retire_streaming_history(task.method, task.args, task.kwargs)
         except BaseException as exc:  # noqa: BLE001 - propagate to caller
             try_set_exception(fut, exc)
             if isinstance(exc, Exception) and self._uni_executor_unavailable():
@@ -1299,6 +1308,13 @@ class DiffusionEngine:
                     self.scheduler.notify_interaction(request_id)
                     self._cv.notify_all()
             try_set_result(fut, result)
+
+    def _retire_streaming_history(self, method: str, args: tuple, kwargs: dict | None) -> None:
+        if method not in ("close_ar_diffusion_session", "reset_ar_diffusion_session"):
+            return
+        allocation = getattr(self.scheduler, "streaming_kv", None)
+        if allocation is not None:
+            allocation.release(args[0] if args else (kwargs or {})["session_id"])
 
     def _fail_pending_rpcs(self, exc: BaseException) -> None:
         while True:
@@ -2369,13 +2385,15 @@ class DiffusionEngine:
                         raise self._closed_error()
                     if method in ("pause_scheduler", "resume_scheduler"):
                         return self._run_engine_control(method, timeout, kwargs)
-                    return self.executor.collective_rpc(
+                    result = self.executor.collective_rpc(
                         method=method,
                         timeout=timeout,
                         args=args,
                         kwargs=kwargs,
                         unique_reply_rank=unique_reply_rank,
                     )
+                    self._retire_streaming_history(method, args, kwargs)
+                    return result
 
         task = self._submit_rpc(method, timeout, args, kwargs, unique_reply_rank)
         try:

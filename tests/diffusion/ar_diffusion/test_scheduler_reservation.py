@@ -343,16 +343,21 @@ def test_noisy_batch_reservations_follow_session_even_in_reverse_order():
             item.req.sampling_params.extra_args = dict(
                 item.req.sampling_params.extra_args, session_id="world-" + item.request_id
             )
-        assert (
-            "ignored_tensor"
-            not in KVExecutionRequest.probe(output).scheduled_new_reqs[0].req.sampling_params.extra_args
-        )
-        engine.execute_fn(output)
+        allocation = scheduler.streaming_kv
+        allocation.schedule(output)
+        result = engine.execute_fn(output)
+        allocation.update(output, result)
+        assert allocation.pools[0].history["world-a"] == tuple(_pages(output, "a"))
+        if base == 0:
+            initial = tuple(_pages(output, "a"))
+        else:
+            assert tuple(_pages(output, "a")) == initial
         assert set(_pages(output, "a")).isdisjoint(_pages(output, "b"))
         assert len(_pages(output, "a")) == len(_pages(output, "b")) == 3
         if base == 0:
             continuation = _new_output("next", session_id="world-a", chunk_base=4, num_chunks=4)
-            with scheduler.reserve_execution_kv(continuation, [runner.kv_execution_request(continuation)]):
+            allocation.schedule(continuation)
+            try:
                 _pages(continuation, "next").reverse()
                 with (
                     pytest.raises(ValueError, match="continuation"),
@@ -361,8 +366,15 @@ def test_noisy_batch_reservations_follow_session_even_in_reverse_order():
                     ),
                 ):
                     pass
+            finally:
+                allocation.pools[0].rollback()
         assert cache.manager.coordinator.single_type_managers[0].reserved_blocks is None
         _assert_released(scheduler)
+    assert len(allocation.pools[0].history) == 2
+    runner.release_noisy_kv("world-a")
+    engine._retire_streaming_history("close_ar_diffusion_session", ("world-a",), {})
+    assert list(allocation.pools[0].history) == ["world-b"]
+    scheduler.close()
 
 
 def test_ar_and_noisy_tensors_are_owned_by_diffusion_kv_backend():
@@ -460,7 +472,9 @@ def test_partial_rank_failure_discards_only_matching_execution(monkeypatch, same
     peer = rank if same_request else replace(rank, targets=(KVReservationTarget("other-dp", 1),))
     closed = []
     runner.close_session = closed.append
-    monkeypatch.setattr("vllm_omni.diffusion.worker.diffusion_worker._all_gather_rank_values", lambda ok: [ok, False])
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.worker.diffusion_worker._all_gather_rank_values", lambda ok: [ok, (False, {})]
+    )
     expected = pytest.raises(RuntimeError, match="another Worker rank") if same_request else nullcontext()
     with engine.scheduler.reserve_execution_kv(output, [rank, peer]), expected, worker._bind_scheduled_kv(output):
         assert runner.kv_cache.manager.coordinator.single_type_managers[0].reserved_blocks
@@ -484,3 +498,39 @@ def test_dispatch_selects_shared_or_rank_local_metadata():
     assert output.kv_metadata.for_rank(1)["a"] is shared
     with pytest.raises(ValueError, match="Missing"):
         output.kv_metadata.for_rank(2)
+
+
+def test_noisy_scheduler_retains_only_confirmed_rings_and_rejects_overcommit():
+    from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVCommit
+    from vllm_omni.diffusion.sched.interface import SchedulerRequestState
+
+    runner = object.__new__(ARDiffusionModelRunner)
+    runner.kv_cache = _cache(max_batch_size=1)
+    runner.pipeline = _bare_pipeline(history=2)
+    scheduler = RequestScheduler()
+    spec = runner.streaming_kv_config(None)
+    scheduler.initialize_streaming_kv([replace(spec, config=replace(spec.config, num_blocks=4))])
+    pool = scheduler.streaming_kv.pools[0]
+    for rid, owner in (("one", "a"), ("two", "b"), ("three", "a")):
+        req = _new_output(rid, session_id=owner, num_chunks=4).scheduled_new_reqs[0].req
+        scheduler._request_states[rid] = SchedulerRequestState(request_id=rid, req=req, sampling_params_key=None)
+        scheduler._waiting.append(rid)
+        out = scheduler.schedule()
+        if owner == "b":
+            assert out.is_empty
+            assert rid in out.finished_req_ids
+            assert pool.history["a"] == initial
+            continue
+        item = out.kv_metadata.for_rank(0)[rid]
+        table = tuple(_pages(out, rid))
+        if rid == "one":
+            initial = table
+        else:
+            assert table == initial
+        commit = DiffusionKVCommit(rid, item.allocation_generation, owner, table)
+        result = RunnerOutput(rid, finished=True, async_output_id="done", kv_commits=({rid: commit},))
+        scheduler.update_from_output(out, result)
+        assert pool.history[owner] == table
+        assert pool.manager.native_manager.block_pool.get_num_free_blocks() == 0
+    scheduler.streaming_kv.release("a")
+    assert pool.manager.native_manager.block_pool.get_num_free_blocks() == 3

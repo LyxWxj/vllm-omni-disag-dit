@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import CellSchedule
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVState
+    from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import CellPlanner
     from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
     from vllm_omni.experimental.ar_diffusion.request_binding import KVRequestBinding
 
@@ -301,6 +302,8 @@ class SupportsARDiffusionWarmup(Protocol):
 @runtime_checkable
 class SupportsNoisyKVSchedule(Protocol):
     """Describe the exact Cell schedule before the pipeline admits a request."""
+
+    def ar_diffusion_kv_planner(self) -> CellPlanner: ...
 
     def ar_diffusion_kv_schedule(self, req: OmniDiffusionRequest) -> tuple[KVRequestBinding, CellSchedule]: ...
 

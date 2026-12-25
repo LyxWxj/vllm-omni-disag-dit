@@ -1475,7 +1475,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         installed_request_ids: list[str] = []
         reqs = [nr.req for nr in scheduler_output.scheduled_new_reqs]
         try:
-            allocations = scheduler_output.kv_metadata.for_rank(0)
+            allocations = scheduler_output.kv_metadata.shared
             for request_id, metadata in allocations.items():
                 self.install_diffusion_kv_metadata(metadata)
                 installed_request_ids.append(request_id)
@@ -1805,7 +1805,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         # fallback dispatch above.
         installed_request_ids: list[str] = []
         try:
-            allocations = scheduler_output.kv_metadata.for_rank(0)
+            allocations = scheduler_output.kv_metadata.shared
             for request_id, metadata in allocations.items():
                 self.install_diffusion_kv_metadata(metadata)
                 installed_request_ids.append(request_id)

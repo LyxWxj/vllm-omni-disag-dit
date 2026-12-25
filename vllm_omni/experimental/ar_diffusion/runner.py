@@ -14,7 +14,8 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
-from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
+from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVCommit, DiffusionKVMetadata
+from vllm_omni.diffusion.diffusion_kv.streaming import StreamingKVConfig
 from vllm_omni.diffusion.distributed.member_batch import ExecutionBatch
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import cfg_step_replicas
 from vllm_omni.diffusion.models.interface import supports_step_execution
@@ -35,9 +36,10 @@ from vllm_omni.experimental.ar_diffusion.capability import (
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
 from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
-from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVPolicy, NoisyKVState
+from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVState
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import visible_window_blocks
 from vllm_omni.experimental.ar_diffusion.kv_cache.reservation import KVExecutionRequest, KVReservationTarget
+from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import NoisyKVSchedule
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
@@ -173,29 +175,30 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self._stepwise_chunk_started: dict[str, float] = {}
         self._active_stepwise_request_id: str | None = None
 
+    def streaming_kv_config(self, dp_rank: int | None) -> StreamingKVConfig | None:
+        cache = self.kv_cache
+        if cache is None or cache.noisy is None:
+            return None
+        if not isinstance(self.pipeline, SupportsNoisyKVSchedule):
+            raise TypeError("Scheduler-managed Noisy KV requires ar_diffusion_kv_planner()")
+        policy = NoisyKVSchedule(self.pipeline.ar_diffusion_kv_planner())
+        return StreamingKVConfig(cache.manager.kv_cache_config, policy, cache.max_batch_size, dp_rank)
+
+    def kv_commits(self, metadata: dict[str, DiffusionKVMetadata]) -> dict[str, DiffusionKVCommit]:
+        cache = self.kv_cache
+        assert cache is not None and cache.noisy is not None
+        commits = {}
+        for rid, item in metadata.items():
+            owner = item.owner_id
+            assert owner is not None
+            table = cache.noisy.policy(owner).block_ids if owner in cache.cache_manager.sequences else ()
+            commits[rid] = DiffusionKVCommit(rid, item.allocation_generation, owner, table)
+        return commits
+
     def kv_execution_request(self, output: DiffusionSchedulerOutput) -> KVExecutionRequest:
-        """Report rank-local layout, live pages and bounded demand without changing history."""
         cache = self.kv_cache
         assert cache is not None
         config = cache.manager.kv_cache_config
-        if cache.noisy is not None:
-            if not isinstance(self.pipeline, SupportsNoisyKVSchedule):
-                raise TypeError("Scheduler-managed Noisy KV requires ar_diffusion_kv_schedule()")
-            state = cache.cache_manager
-            tables = {key: tuple(state.block_ids(seq)[0]) for key, seq in state.sequences.items()}
-            resident = frozenset(page for table in tables.values() for page in table)
-            targets = []
-            owners = set()
-            for item in output.scheduled_new_reqs:
-                binding, schedule = self.pipeline.ar_diffusion_kv_schedule(item.req)
-                if binding.owner in owners:
-                    raise ValueError("Noisy KV batch schedules multiple requests for the same session")
-                owners.add(binding.owner)
-                table = tables.get(binding.owner, ())
-                count = len(table) if table and not binding.reset else NoisyKVPolicy.required_blocks(schedule)
-                targets.append(KVReservationTarget(item.request_id, count, table, not binding.persist and not table))
-            return KVExecutionRequest(config, resident, tuple(targets), cache.max_batch_size)
-
         spec = self._ar_diffusion_kv_cache_spec
         assert spec is not None
         resident = frozenset(page for state in self._sessions.values() for page in state.resident_block_ids())
@@ -252,6 +255,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             if cache.noisy is not None:
                 binding = bindings[request_id]
                 owner = binding.owner
+                if metadata[request_id].owner_id not in (None, owner):
+                    raise ValueError("Noisy KV owner mismatch")
                 if not binding.reset and owner in cache.cache_manager.sequences:
                     if cache.noisy.policy(owner).block_ids != tuple(ids):
                         raise ValueError("Noisy KV continuation does not match the reserved table")
