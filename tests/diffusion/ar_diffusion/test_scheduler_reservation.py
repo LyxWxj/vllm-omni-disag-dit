@@ -54,6 +54,7 @@ def _paged_runner():
     runner = object.__new__(ARDiffusionModelRunner)
     runner.kv_cache = cache
     runner._sessions = {"session": state}
+    runner.od_config = SimpleNamespace(step_execution=True)
     runner._session_capacity = 2
     runner._ar_diffusion_kv_cache_spec = SimpleNamespace(multi_block_rollout=True, segmented=None, prefill_frames=0)
     return runner
@@ -209,18 +210,29 @@ def test_segment_reservations_reuse_only_retired_pages():
     runner._ar_diffusion_kv_cache_spec.segmented = SPEC
     segments = runner._sessions["session"].segmented("main")
     scheduler = StepScheduler()
+    scheduler.initialize_streaming_kv([runner.streaming_kv_config(None)])
+    allocation = scheduler.streaming_kv
+    pool = allocation.pools[0]
     for turn in range(2):
         output = _wave()
-        with scheduler.reserve_execution_kv(output, [runner.kv_execution_request(output)]):
-            assigned = _pages(output)
-            assert len(assigned) == SPEC.retained_blocks(16) + SPEC.pending_blocks(16)
-            with runner.bind_diffusion_kv_metadata(output.kv_metadata_by_rank[0], ()):
-                for step in range(12):
-                    previous = set(segments.resident_block_ids())
-                    append(segments, (17, 3), offset=turn * 12 + step)
-                    assert previous.isdisjoint(segments.resident_block_ids())
-                    assert set(segments.resident_block_ids()).issubset(assigned)
-        _assert_released(scheduler)
+        allocation.schedule(output)
+        assigned = _pages(output)
+        assert len(assigned) == SPEC.retained_blocks(16) + SPEC.pending_blocks(16)
+        with runner.bind_diffusion_kv_metadata(output.kv_metadata_by_rank[0], ()):
+            for step in range(12):
+                previous = set(segments.resident_block_ids())
+                append(segments, (17, 3), offset=turn * 12 + step)
+                assert previous.isdisjoint(segments.resident_block_ids())
+                assert set(segments.resident_block_ids()).issubset(assigned)
+        commits = runner.kv_commits(output.kv_metadata.for_rank(0))
+        allocation.update(output, RunnerOutput("session", kv_commits=(commits,)))
+        assert pool.history["session"] == tuple(segments.resident_block_ids())
+        assert not pool.pending
+    previous = pool.history["session"]
+    pool.trim("session", previous[:1])
+    assert pool.history["session"] == previous[:1]
+    assert pool.manager.native_manager.block_pool.get_num_free_blocks() == pool.spec.config.num_blocks - 2
+    scheduler.close()
 
 
 def _engine(runner, *, step, explicit):
@@ -283,16 +295,20 @@ def test_engine_reservations_reach_worker_and_recover_after_failure(step, explic
         return DiffusionOutput()
 
     runner.execute_model = runner.execute_stepwise = run
-    if step:
-        with pytest.raises(ValueError, match="model rejected"):
-            engine.execute_fn(_wave())
-    else:
-        result = engine.execute_fn(_new_output("session", session_id="session"))
-        assert "model rejected" in result["session"].result.error
-    assert window.reserved_blocks is None
-    _assert_released(scheduler)
-    output = _new_output("session", session_id="session")
+    runner.close_session = lambda owner: None
+    runner.release_step_requests = lambda ids: None
+    output = _wave() if step else _new_output("session", session_id="session")
+    allocation = scheduler.streaming_kv
+    allocation.schedule(output)
     result = engine.execute_fn(output)
+    assert "model rejected" in result["session"].result.error
+    allocation.update(output, result)
+    assert window.reserved_blocks is None
+    assert not allocation.pools[0].pending
+    output = _new_output("session", session_id="session")
+    allocation.schedule(output)
+    result = engine.execute_fn(output)
+    allocation.update(output, result)
     assert result["session"].result is None or not result["session"].result.error
     assert len(_pages(output)) == 2  # one frame per local CFG branch
     worker = engine.executor.driver_worker.worker
@@ -430,35 +446,41 @@ def test_bounded_session_history_survives_interleaving_eviction_and_reset():
 
     runner = make_runner(CapablePipeline(lingbot_like_spec(capacity=2)))
     scheduler = RequestScheduler()
+    spec = runner.streaming_kv_config(None)
+    scheduler.initialize_streaming_kv([replace(spec, config=replace(spec.config, num_blocks=16))])
+    pool = scheduler.streaming_kv.pools[0]
     # Six live frames per owner, three in flight and the native null block.
     for tick, owner in enumerate(("default", "b", "default", "b", "default", "c", "c")):
         reset = tick == 6
         args = {} if owner == "default" else {"session_id": owner}
         output = _new_output(str(tick), reset=reset, **args)
-        demand = runner.kv_execution_request(output)
-        demand = replace(demand, config=replace(demand.config, num_blocks=16))
         prior = {key: set(state.resident_block_ids()) for key, state in runner._sessions.items()}
-        with scheduler.reserve_execution_kv(output, [demand]):
-            assigned = _pages(output, str(tick))
-            if tick == 4:
-                assert len(demand.resident) == 12
-                assert demand.resident.isdisjoint(assigned)
-            if tick == 5:
-                assert set(assigned) <= prior["b"]
-            with runner.bind_diffusion_kv_metadata(output.kv_metadata_by_rank[0], [output.scheduled_new_reqs[0].req]):
-                if reset:
-                    runner.reset_session(owner)
-                state = commit_one_block(runner, owner, "main")
-                assert set(state.resident_block_ids()) <= set(assigned) | prior.get(owner, set())
-                for other, current in runner._sessions.items():
-                    if other != owner:
-                        assert set(current.resident_block_ids()) == prior[other]
-                        assert prior[other].isdisjoint(state.resident_block_ids())
+        resident = set().union(*prior.values())
+        scheduler.streaming_kv.schedule(output)
+        assigned = _pages(output, str(tick))
+        if tick == 4:
+            assert len(resident) == 12
+            assert resident.isdisjoint(assigned)
+        if tick == 5:
+            assert set(assigned) <= prior["b"]
+        with runner.bind_diffusion_kv_metadata(output.kv_metadata_by_rank[0], [output.scheduled_new_reqs[0].req]):
+            if reset:
+                runner.reset_session(owner)
+            state = commit_one_block(runner, owner, "main")
+            assert set(state.resident_block_ids()) <= set(assigned) | prior.get(owner, set())
+            for other, current in runner._sessions.items():
+                if other != owner:
+                    assert set(current.resident_block_ids()) == prior[other]
+                    assert prior[other].isdisjoint(state.resident_block_ids())
+        commits = runner.kv_commits(output.kv_metadata.for_rank(0))
+        scheduler.streaming_kv.update(output, RunnerOutput(str(tick), kv_commits=(commits,)))
+        assert list(pool.history) == list(runner._sessions)
+        assert pool.history[owner] == tuple(state.resident_block_ids())
     assert list(runner._sessions) == ["default", "c"]
     runner.close_session("c")
-    assert runner.kv_execution_request(_new_output("next")).resident == frozenset(
-        runner._sessions["default"].resident_block_ids()
-    )
+    scheduler.streaming_kv.release("c")
+    assert set(pool.history) == {"default"}
+    scheduler.close()
     _assert_released(scheduler)
 
 
@@ -511,6 +533,7 @@ def test_noisy_scheduler_retains_only_confirmed_rings_and_rejects_overcommit():
     spec = runner.streaming_kv_config(None)
     scheduler.initialize_streaming_kv([replace(spec, config=replace(spec.config, num_blocks=4))])
     pool = scheduler.streaming_kv.pools[0]
+    initial = ()
     for rid, owner in (("one", "a"), ("two", "b"), ("three", "a")):
         req = _new_output(rid, session_id=owner, num_chunks=4).scheduled_new_reqs[0].req
         scheduler._request_states[rid] = SchedulerRequestState(request_id=rid, req=req, sampling_params_key=None)
@@ -534,3 +557,30 @@ def test_noisy_scheduler_retains_only_confirmed_rings_and_rejects_overcommit():
         assert pool.manager.native_manager.block_pool.get_num_free_blocks() == 0
     scheduler.streaming_kv.release("a")
     assert pool.manager.native_manager.block_pool.get_num_free_blocks() == 3
+
+
+def test_cached_dispatch_refuses_stale_commit_and_retains_cancelled_pages_until_confirmation():
+    runner = _paged_runner()
+    scheduler = StepScheduler()
+    scheduler.initialize_streaming_kv([runner.streaming_kv_config(None)])
+    allocation = scheduler.streaming_kv
+    pool = allocation.pools[0]
+    wave = _wave()
+    allocation.schedule(wave)
+    with runner.bind_diffusion_kv_metadata(wave.kv_metadata.for_rank(0), ()):
+        state = runner._sessions["session"]
+        state.get_kv_caches("positive", 4, True)
+        state.commit_paged_context("positive")
+    previous = RunnerOutput("session", kv_commits=(runner.kv_commits(wave.kv_metadata.for_rank(0)),))
+    allocation.update(wave, previous)
+    next_wave = _wave()
+    allocation.schedule(next_wave)
+    with pytest.raises(RuntimeError, match="Invalid streaming KV commit"):
+        allocation.update(wave, previous)
+    assert pool.history["session"] == tuple(state.resident_block_ids())
+    allocation.cancel("session")
+    assert pool.pending
+    current = runner.kv_commits(next_wave.kv_metadata.for_rank(0))
+    allocation.update(next_wave, RunnerOutput("session", kv_commits=(current,)))
+    assert not pool.history
+    assert pool.manager.native_manager.block_pool.get_num_free_blocks() == pool.spec.config.num_blocks - 1

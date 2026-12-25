@@ -1296,7 +1296,7 @@ class DiffusionEngine:
                     kwargs=task.kwargs,
                     unique_reply_rank=task.unique_reply_rank,
                 )
-                self._retire_streaming_history(task.method, task.args, task.kwargs)
+                self._retire_streaming_history(task.method, task.args, task.kwargs, result)
         except BaseException as exc:  # noqa: BLE001 - propagate to caller
             try_set_exception(fut, exc)
             if isinstance(exc, Exception) and self._uni_executor_unavailable():
@@ -1309,12 +1309,22 @@ class DiffusionEngine:
                     self._cv.notify_all()
             try_set_result(fut, result)
 
-    def _retire_streaming_history(self, method: str, args: tuple, kwargs: dict | None) -> None:
-        if method not in ("close_ar_diffusion_session", "reset_ar_diffusion_session"):
+    def _retire_streaming_history(self, method: str, args: tuple, kwargs: dict | None, result: object = None) -> None:
+        if method not in ("close_ar_diffusion_session", "reset_ar_diffusion_session", "undo_last_ar_diffusion_segment"):
             return
         allocation = getattr(self.scheduler, "streaming_kv", None)
-        if allocation is not None:
-            allocation.release(args[0] if args else (kwargs or {})["session_id"])
+        if allocation is None:
+            return
+        owner = args[0] if args else (kwargs or {})["session_id"]
+        if method == "undo_last_ar_diffusion_segment":
+            replies = result if isinstance(result, list) else [result]
+            if len(replies) != len(allocation.pools):
+                raise RuntimeError("Missing rank-local KV undo confirmation")
+            for pool, reply in zip(allocation.pools, replies, strict=True):
+                if isinstance(reply, dict) and "kv_retained" in reply:
+                    pool.trim(owner, reply.pop("kv_retained"))
+        elif result is None or result is True or (isinstance(result, list) and all(v is True for v in result)):
+            allocation.release(owner)
 
     def _fail_pending_rpcs(self, exc: BaseException) -> None:
         while True:
@@ -2392,7 +2402,7 @@ class DiffusionEngine:
                         kwargs=kwargs,
                         unique_reply_rank=unique_reply_rank,
                     )
-                    self._retire_streaming_history(method, args, kwargs)
+                    self._retire_streaming_history(method, args, kwargs, result)
                     return result
 
         task = self._submit_rpc(method, timeout, args, kwargs, unique_reply_rank)
@@ -2602,6 +2612,10 @@ class DiffusionEngine:
             # Abort processing is serialized with execution. There may never be
             # another scheduler wave to deliver finished_req_ids to the runner.
             self.executor.collective_rpc("release_step_requests", args=(request_ids,))
+            allocation = getattr(self.scheduler, "streaming_kv", None)
+            if allocation is not None:
+                for rid in request_ids:
+                    allocation.cancel(rid)
         self._remove_diffusion_kv_requests(request_ids)
 
     def _finalize_finished_request(

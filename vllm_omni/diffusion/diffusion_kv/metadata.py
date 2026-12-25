@@ -59,6 +59,7 @@ class DiffusionKVMetadata:
     contexts: tuple[DiffusionKVContextMetadata, ...] = ()
     owner_id: str | None = None
     retained_block_ids: tuple[int, ...] = ()
+    retiring_owner: str | None = None
 
 
 @dataclass(frozen=True)
@@ -87,3 +88,4 @@ class DiffusionKVCommit:
     owner_id: str
     block_ids: tuple[int, ...]
     admitted: bool = True
+    keep_owner: bool = False

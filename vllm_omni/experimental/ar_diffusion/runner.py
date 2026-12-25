@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -39,10 +39,9 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCa
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVState
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import visible_window_blocks
 from vllm_omni.experimental.ar_diffusion.kv_cache.reservation import KVExecutionRequest, KVReservationTarget
-from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import NoisyKVSchedule
+from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import ARKVSchedule, NoisyKVSchedule, request_session
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
-from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
@@ -177,22 +176,62 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
 
     def streaming_kv_config(self, dp_rank: int | None) -> StreamingKVConfig | None:
         cache = self.kv_cache
-        if cache is None or cache.noisy is None:
+        if cache is None:
             return None
-        if not isinstance(self.pipeline, SupportsNoisyKVSchedule):
-            raise TypeError("Scheduler-managed Noisy KV requires ar_diffusion_kv_planner()")
-        policy = NoisyKVSchedule(self.pipeline.ar_diffusion_kv_planner())
-        return StreamingKVConfig(cache.manager.kv_cache_config, policy, cache.max_batch_size, dp_rank)
+        if cache.noisy is not None:
+            if not isinstance(self.pipeline, SupportsNoisyKVSchedule):
+                raise TypeError("Scheduler-managed Noisy KV requires ar_diffusion_kv_planner()")
+            policy = NoisyKVSchedule(self.pipeline.ar_diffusion_kv_planner())
+            return StreamingKVConfig(cache.manager.kv_cache_config, policy, cache.max_batch_size, dp_rank)
+        spec = self._ar_diffusion_kv_cache_spec
+        assert spec is not None
+
+        def pages(prefill: int) -> int:
+            if spec.segmented is not None:
+                count = spec.segmented.retained_blocks(cache.block_size) + spec.segmented.pending_blocks(
+                    cache.block_size
+                )
+            else:
+                count = -(-(cache.spec.chunk_size * (cache.frames_per_block + prefill)) // cache.block_size)
+                if spec.multi_block_rollout:
+                    count += visible_window_blocks(
+                        chunk_size=cache.spec.chunk_size,
+                        block_size=cache.block_size,
+                        sink_tokens=cache.spec.sink_chunks * cache.spec.chunk_size,
+                        window_tokens=cache.spec.sliding_window,
+                    )
+            return count * cache.num_local_kv_branches
+
+        window = ARKVSchedule(
+            pages(0),
+            pages(spec.prefill_frames),
+            self._session_capacity,
+            spec.multi_block_rollout or spec.segmented is not None,
+            self.od_config.step_execution,
+        )
+        return StreamingKVConfig(cache.manager.kv_cache_config, window, dp_rank=dp_rank)
+
+    def retained_kv(self, owner: str) -> tuple[int, ...]:
+        state = self._sessions.get(owner)
+        return tuple(state.resident_block_ids()) if state is not None else ()
 
     def kv_commits(self, metadata: dict[str, DiffusionKVMetadata]) -> dict[str, DiffusionKVCommit]:
         cache = self.kv_cache
-        assert cache is not None and cache.noisy is not None
+        assert cache is not None
         commits = {}
         for rid, item in metadata.items():
             owner = item.owner_id
             assert owner is not None
-            table = cache.noisy.policy(owner).block_ids if owner in cache.cache_manager.sequences else ()
-            commits[rid] = DiffusionKVCommit(rid, item.allocation_generation, owner, table)
+            if cache.noisy is not None:
+                table = cache.noisy.policy(owner).block_ids if owner in cache.cache_manager.sequences else ()
+                admitted = True
+            else:
+                table = self.retained_kv(owner)
+                # A rejected admission must not retire its proposed LRU victim.
+                admitted = not self._kv_rejected and item.retiring_owner not in self._sessions
+            commits[rid] = DiffusionKVCommit(
+                rid, item.allocation_generation, owner, table, admitted, cache.noisy is None and owner in self._sessions
+            )
         return commits
 
     def kv_execution_request(self, output: DiffusionSchedulerOutput) -> KVExecutionRequest:
@@ -243,6 +282,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         """Install only the Scheduler's physical IDs for the duration of this call."""
         cache = self.kv_cache
         assert cache is not None
+        self._kv_rejected = False
         window = cache.manager.coordinator.single_type_managers[0]
         pages = cache.manager.block_pool.blocks
         bindings = {req.request_id: kv_request_binding(req) for req in requests} if cache.noisy is not None else {}
@@ -250,6 +290,22 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         installed = cache.diffusion_kv_backend.install_block_tables(
             metadata, num_blocks=len(pages), block_size=cache.spec.block_size
         )
+        if cache.noisy is None:
+            (item,) = metadata.values()
+            expected = item.request_id
+            if requests and not (self.od_config.step_execution and requests[0].use_step_execution):
+                try:
+                    expected = request_session(requests[0])[0]
+                except ARDiffusionRequestRejectedError:
+                    # The pipeline returns the typed rejection before admission.
+                    pass
+            if item.owner_id is not None and item.owner_id != expected:
+                raise ValueError("AR KV owner mismatch")
+            if (
+                item.owner_id is not None
+                and self.retained_kv(item.retiring_owner or expected) != item.retained_block_ids
+            ):
+                raise ValueError("AR KV history differs from the Scheduler table")
         for request_id, ids in installed.items():
             owner = request_id
             if cache.noisy is not None:
@@ -608,24 +664,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             evict=partial(self._release_session, reset_model=False, reason="lru_eviction"),
         )
 
-    @staticmethod
-    def _request_session(
-        req: OmniDiffusionRequest,
-    ) -> tuple[str, Mapping, ARDiffusionTickRequest | None]:
-        extra_args = req.sampling_params.extra_args
-        if extra_args is None:
-            extra_args = {}
-        if not isinstance(extra_args, Mapping):
-            raise ARDiffusionRequestRejectedError(
-                f"AR-Diffusion extra_args must be a mapping, got {type(extra_args).__name__}."
-            )
-        try:
-            tick = ARDiffusionTickRequest.from_extra_args(extra_args)
-        except ValueError as exc:
-            raise ARDiffusionRequestRejectedError(str(exc)) from exc
-        if tick is not None:
-            return tick.session_id, extra_args, tick
-        return str(extra_args.get("session_id") or "default"), extra_args, None
+    _request_session = staticmethod(request_session)
 
     @contextmanager
     def _bound_ar_session(
@@ -831,6 +870,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         try:
             session_id, extra_args, tick = self._request_session(req)
         except ARDiffusionRequestRejectedError as exc:
+            self._kv_rejected = True
             return DiffusionOutput.from_exception(exc)
         reset = tick.reset if tick is not None else bool(extra_args.get("reset", False))
         close_session = tick.close_session if tick is not None else bool(extra_args.get("close_session", False))
@@ -857,6 +897,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             )
         self._perf_e2e_times.append(time.perf_counter() - started)
         if not admitted:
+            self._kv_rejected = True
             return output
         if getattr(output, "error", None):
             # The base runner serializes OmniClientError into DiffusionOutput,

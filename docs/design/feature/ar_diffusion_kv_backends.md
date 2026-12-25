@@ -67,22 +67,22 @@ The engine selects the same reservation path for an explicit AR runner and
 the AR engine default. A serialized execution can contain many model forwards
 or Cell ticks.
 
-1. `get_kv_execution_requests` sends a request header without media tensors.
-   Each rank reports its cache geometry, live pages and per-request demand.
-2. `BaseScheduler.reserve_execution_kv` pins that snapshot and reserves the
-   additional pages through `DiffusionKVCacheManager.reserve_request`.
-   `DiffusionSchedulerOutput.kv_metadata_by_rank` carries `DiffusionKVMetadata`
-   keyed by request ID, including for cached steps. All ranks must fit before
-   dispatch.
-3. The Worker checks the request ID and allocation generation, then binds
-   its rank's pages around the forward. A NoisyKV continuation must match
-   the retained table in order. Local tables can reuse a page once its
-   reference count reaches zero. If only some ranks raise during execution,
-   the ranks serving that request discard its partial history before returning.
-4. On return or failure, the Scheduler releases the execution reservations
-   and pins together. The next execution takes a fresh snapshot before
-   allocating. This includes changes due to reset, close, cancellation,
-   eviction, undo or a pending transport wait between calls.
+1. The Engine collects rank geometry, DP placement and a serializable policy
+   once after model initialization. During `schedule()` the policy describes
+   each public request, its persistent owner, reusable history and bounded
+   write demand. All physical pools must fit before dispatch.
+2. The Scheduler calls `DiffusionKVCacheManager.reserve_request()` for new
+   pages and keeps one reference to each retained page across dispatches.
+   The Worker checks identity, generation and retained order before installing
+   the resulting tables, including for cached steps.
+3. The Worker reports the pages still referenced by the affected owners
+   through the execution reply. A partial-rank failure discards the affected
+   request's history on its participating ranks. All ranks confirm retirement
+   before the Scheduler reuses those pages.
+4. `update_from_output()` validates the commits before any rank changes
+   ownership. It transfers references to the retained set and releases each
+   temporary reservation. A rejected admission preserves the former LRU
+   victim. Close, reset and undo retire only confirmed history references.
 
 For AR, a normal call reserves the current span per local CFG branch and
 accounts for prefill on admission. Multi-block rollouts include the visible

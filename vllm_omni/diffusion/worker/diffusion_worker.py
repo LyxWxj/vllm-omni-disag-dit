@@ -22,7 +22,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import torch
@@ -105,6 +105,7 @@ from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunn
 from vllm_omni.diffusion.worker.utils import (
     BaseRunnerOutput,
     BatchRunnerOutput,
+    RunnerOutput,
     _close_vae_tile_runtime,
     _leases_vae_tile_submission,
     _resume_vae_tiles,
@@ -151,12 +152,25 @@ _REQUEST_CHUNK_EXECUTE_METHODS = frozenset({"execute_model", "execute_model_batc
 @runtime_checkable
 class _KVReservationRunner(Protocol):
     def streaming_kv_config(self, dp_rank: int | None) -> StreamingKVConfig | None: ...
+    def retained_kv(self, owner: str) -> tuple[int, ...]: ...
     def kv_commits(self, metadata: dict[str, DiffusionKVMetadata]) -> dict[str, DiffusionKVCommit]: ...
     def kv_execution_request(self, output: DiffusionSchedulerOutput) -> KVExecutionRequest: ...
     def bind_diffusion_kv_metadata(
         self, metadata: dict[str, DiffusionKVMetadata], requests: Sequence[OmniDiffusionRequest]
     ) -> AbstractContextManager[None]: ...
     def discard_execution_kv(self, request_ids: Sequence[str], requests: Sequence[OmniDiffusionRequest]) -> None: ...
+
+
+@dataclass
+class _KVDispatch:
+    commits: list[dict[str, DiffusionKVCommit]] = field(default_factory=list)
+    failure: Exception | None = None
+
+    def failed_batch(self, ids: Sequence[str]) -> BatchRunnerOutput:
+        assert self.failure is not None
+        return BatchRunnerOutput.from_list(
+            [RunnerOutput(rid, finished=True, result=DiffusionOutput.from_exception(self.failure)) for rid in ids]
+        )
 
 
 @dataclass
@@ -1008,17 +1022,19 @@ class DiffusionWorker:
         self,
         request: OmniDiffusionRequest | DiffusionSchedulerOutput,
         by_rank: tuple[dict[str, DiffusionKVMetadata], ...] = (),
-    ) -> Iterator[list[dict[str, DiffusionKVCommit]]]:
-        commits = []
+    ) -> Iterator[_KVDispatch]:
+        dispatch = _KVDispatch()
+        commits = dispatch.commits
         if isinstance(request, DiffusionSchedulerOutput):
             batch = request.kv_metadata
             by_rank = batch.by_rank
         else:
             batch = DiffusionKVBatchMetadata(by_rank=by_rank)
         if not by_rank:
-            if getattr(self, "_requires_execution_kv", False):
+            cleanup_only = isinstance(request, DiffusionSchedulerOutput) and not request.scheduled_request_ids
+            if getattr(self, "_requires_execution_kv", False) and not cleanup_only:
                 raise RuntimeError("Missing Scheduler KV metadata")
-            yield commits
+            yield dispatch
             return
         if isinstance(request, DiffusionSchedulerOutput):
             requests = [item.req for item in request.scheduled_new_reqs]
@@ -1028,34 +1044,45 @@ class DiffusionWorker:
             ids = [request.request_id]
         metadata = batch.for_rank(self.rank)
         runner = self._kv_reservation_runner()
-        succeeded = False
         local_commit = {}
+        managed = all(item.owner_id is not None for item in metadata.values())
+        bound = False
         try:
             if metadata.keys() != set(ids):
                 raise ValueError("Mismatched Scheduler KV request identity")
             with runner.bind_diffusion_kv_metadata(metadata, requests):
-                yield commits
-            if any(m.owner_id is not None for m in metadata.values()):
+                bound = True
+                yield dispatch
+            if managed:
                 local_commit = runner.kv_commits(metadata)
-
-            succeeded = True
+        except Exception as exc:
+            dispatch.failure = exc
+            if not bound or not managed:
+                raise
         finally:
-            if len(by_rank) == 1 and local_commit:
-                commits.append(local_commit)
-            if len(by_rank) > 1:
-                # The executor may only read rank zero's reply. A partial commit
-                # must be discarded by its peers, independently for each DP request.
-                reports = _all_gather_rank_values((succeeded, local_commit))
-                statuses = [report[0] for report in reports]
-                if local_commit:
-                    commits.extend(report[1] for report in reports)
-                if any(
-                    ok != succeeded and peer.keys() == metadata.keys()
-                    for ok, peer in zip(statuses, by_rank, strict=True)
-                ):
+            report = (dispatch.failure is None, local_commit)
+            reports = _all_gather_rank_values(report) if len(by_rank) > 1 else [report]
+            failed = any(
+                not ok and peer.keys() == metadata.keys() for (ok, _), peer in zip(reports, by_rank, strict=True)
+            )
+            if failed and bound and dispatch.failure is None:
+                dispatch.failure = RuntimeError("Diffusion KV execution failed on another Worker rank")
+            if not managed:
+                if failed and bound:
                     runner.discard_execution_kv(ids, requests)
-                    if succeeded:
-                        raise RuntimeError("Diffusion KV execution failed on another Worker rank")
+                    assert dispatch.failure is not None
+                    raise dispatch.failure
+            elif any(not ok for ok, _ in reports):
+                # Every rank enters the cleanup collective, including ranks whose
+                # transport wait failed. A lost confirmation keeps pages occupied.
+                def retire():
+                    if failed and bound:
+                        runner.discard_execution_kv(ids, requests)
+                    return runner.kv_commits(metadata) if bound else {}
+
+                commits.extend(_run_and_gather_rank_values("Streaming KV retirement", retire))
+            else:
+                commits.extend(report[1] for report in reports)
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         """Return native rank-local specs for every diffusion Worker."""
@@ -1304,14 +1331,18 @@ class DiffusionWorker:
         """Close runner-owned AR state through the collective RPC boundary."""
         return self._run_ar_diffusion_session_lifecycle("close_session", session_id)
 
-    def undo_last_ar_diffusion_segment(self, session_id: str, expected_chunk_index: int) -> dict[str, int | None]:
+    def undo_last_ar_diffusion_segment(self, session_id: str, expected_chunk_index: int) -> dict[str, object]:
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session_id must be a non-empty string.")
         if type(expected_chunk_index) is not int or expected_chunk_index < 0:
             raise ValueError("expected_chunk_index must be a non-negative integer.")
         assert self.model_runner is not None, "Model runner not initialized"
         undo = getattr(self.model_runner, "undo_last_segment", None)
-        return {"frame_start": undo(session_id, expected_chunk_index) if callable(undo) else None}
+        frame = undo(session_id, expected_chunk_index) if callable(undo) else None
+        result: dict[str, object] = {"frame_start": frame}
+        if frame is not None and getattr(self, "_requires_execution_kv", False):
+            result["kv_retained"] = self._kv_reservation_runner().retained_kv(session_id)
+        return result
 
     def _get_weight_transfer_engine(self) -> WeightTransferEngine:
         """Return the initialized weight transfer engine, or raise if unset."""
@@ -1580,7 +1611,7 @@ class DiffusionWorker:
         else:
             request = req
 
-        with self._bind_scheduled_kv(request, kv_metadata_by_rank) as commits:
+        with self._bind_scheduled_kv(request, kv_metadata_by_rank) as dispatch:
             if self.lora_manager is not None:
                 try:
                     self.lora_manager.set_request_adapters(
@@ -1600,8 +1631,10 @@ class DiffusionWorker:
             if profiler:
                 profiler.step()
 
-        if commits:
-            output.kv_commits = tuple(commits)
+        if dispatch.failure is not None:
+            output = DiffusionOutput.from_exception(dispatch.failure)
+        if dispatch.commits:
+            output.kv_commits = tuple(dispatch.commits)
         # Each primary rank returns its own output tagged with its DP rank
         # so the executor can match results to requests by dp_rank.
         # Non-primary ranks (SP/TP > 0) do not reply.
@@ -1617,7 +1650,7 @@ class DiffusionWorker:
     ) -> BatchRunnerOutput:
         """Batch forward: LoRA activate once, delegate to model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
-        with self._bind_scheduled_kv(scheduler_output) as commits:
+        with self._bind_scheduled_kv(scheduler_output) as dispatch:
             # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
             if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
                 sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
@@ -1634,15 +1667,17 @@ class DiffusionWorker:
                 output = self.model_runner.execute_model_batch(scheduler_output, od_config)
             if profiler:
                 profiler.step()
-        if commits:
-            output.kv_commits = tuple(commits)
+        if dispatch.failure is not None:
+            output = dispatch.failed_batch(scheduler_output.scheduled_request_ids)
+        if dispatch.commits:
+            output.kv_commits = tuple(dispatch.commits)
         return output
 
     @_leases_vae_tile_submission
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
         """Execute one diffusion step by delegating to the model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
-        with self._bind_scheduled_kv(scheduler_output) as commits:
+        with self._bind_scheduled_kv(scheduler_output) as dispatch:
             self._activate_step_lora(scheduler_output)
             profiler = self._get_profiler()
             ctx = profiler.annotate_context_manager("diffusion_step") if profiler else nullcontext()
@@ -1661,8 +1696,10 @@ class DiffusionWorker:
                     self._step_lora_state.pop(request_id, None)
                 self._finish_flashinfer_tuning(list(scheduler_output.scheduled_request_ids), completed=False)
                 raise
-        if commits:
-            output.kv_commits = tuple(commits)
+        if dispatch.failure is not None:
+            output = dispatch.failed_batch(scheduler_output.scheduled_request_ids)
+        if dispatch.commits:
+            output.kv_commits = tuple(dispatch.commits)
         # The runner owns model state; retire the worker's metadata before idle.
         finished_ids = []
         for request_id in scheduler_output.scheduled_request_ids:
@@ -1671,7 +1708,7 @@ class DiffusionWorker:
                 self._step_lora_state.pop(request_id, None)
                 finished_ids.append(request_id)
         self._finish_flashinfer_tuning(finished_ids, completed=True)
-        if profiler:
+        if dispatch.failure is None and profiler:
             profiler.step()
         return output
 

@@ -62,6 +62,8 @@ class StreamingKVPool:
         )
         self.history: OrderedDict[str, tuple[int, ...]] = OrderedDict()
         self.pending: dict[str, DiffusionKVRequirement] = {}
+        self.cancelled: set[str] = set()
+        self.generations: dict[str, int] = {}
 
     def release(self, owner: str) -> None:
         pages = self.history.pop(owner, ())
@@ -93,6 +95,7 @@ class StreamingKVPool:
             (DiffusionKVSequenceMetadata(0, 0, length, length, (pages,)),),
             owner_id=target.owner_id,
             retained_block_ids=retained,
+            retiring_owner=target.victim,
         )
 
     def reserve(self, output: DiffusionSchedulerOutput) -> dict[str, DiffusionKVMetadata]:
@@ -120,6 +123,8 @@ class StreamingKVPool:
         for rid in self.pending:
             self.manager.free_request(rid)
         self.pending.clear()
+        self.cancelled.clear()
+        self.generations.clear()
 
     def validate(self, metadata: DiffusionKVMetadata, commit: DiffusionKVCommit) -> None:
         target = self.pending[metadata.request_id]
@@ -128,6 +133,7 @@ class StreamingKVPool:
         if (
             commit.request_id != target.request_id
             or commit.owner_id != target.owner_id
+            or commit.allocation_generation != self.generations.get(commit.request_id)
             or commit.allocation_generation != metadata.allocation_generation
             or len(set(pages)) != len(pages)
             or not allowed.issuperset(pages)
@@ -137,19 +143,33 @@ class StreamingKVPool:
 
     def commit(self, commit: DiffusionKVCommit) -> None:
         target = self.pending[commit.request_id]
+        if commit.request_id in self.cancelled:
+            self.release(target.owner_id)
+            return
         if not commit.admitted:
             return
         pool = self.manager.native_manager.block_pool
         owner = target.owner_id
         old = self.history.get(target.victim or owner, ())
-        if old == commit.block_ids and target.victim is None and owner in self.history:
+        if old == commit.block_ids and target.victim is None and owner in self.history and (old or commit.keep_owner):
             self.history.move_to_end(owner)
             return
         if commit.block_ids:
             pool.touch([pool.blocks[i] for i in commit.block_ids])
         self.release(target.victim or owner)
-        if commit.block_ids:
+        if commit.block_ids or commit.keep_owner:
             self.history[owner] = commit.block_ids
+
+    def trim(self, owner: str, retained: tuple[int, ...]) -> None:
+        old = self.history.get(owner, ())
+        if len(set(retained)) != len(retained) or not set(old).issuperset(retained):
+            raise RuntimeError("Invalid retained streaming KV pages after undo")
+        pool = self.manager.native_manager.block_pool
+        released = set(old).difference(retained)
+        if released:
+            pool.free_blocks([pool.blocks[i] for i in released])
+        if owner in self.history:
+            self.history[owner] = retained
 
     def close(self) -> None:
         self.rollback()
@@ -171,6 +191,8 @@ class StreamingKVAllocation:
             raise RuntimeError("Previous streaming KV execution has not retired")
         try:
             output.kv_metadata_by_rank = tuple(pool.reserve(output) for pool in self.pools)
+            for pool, tables in zip(self.pools, output.kv_metadata_by_rank, strict=True):
+                pool.generations = {rid: item.allocation_generation for rid, item in tables.items()}
         except Exception:
             for pool in self.pools:
                 pool.rollback()
@@ -181,6 +203,8 @@ class StreamingKVAllocation:
             return
         updates = []
         for rank, (pool, tables) in enumerate(zip(self.pools, output.kv_metadata_by_rank, strict=True)):
+            if tables.keys() != pool.pending.keys():
+                raise RuntimeError("Mismatched streaming KV dispatch")
             for rid, metadata in tables.items():
                 entry = results.get_request_output(rid)
                 commits = getattr(results, "kv_commits", ()) or (entry.kv_commits if entry is not None else ())
@@ -197,6 +221,14 @@ class StreamingKVAllocation:
             pool.commit(commit)
         for pool in self.pools:
             pool.rollback()
+
+    def cancel(self, rid: str) -> None:
+        for pool in self.pools:
+            target = pool.pending.get(rid)
+            if target is not None and target.owner_id == rid:
+                pool.cancelled.add(rid)
+            elif target is None:
+                pool.release(rid)
 
     def release(self, owner: str) -> None:
         for pool in self.pools:
