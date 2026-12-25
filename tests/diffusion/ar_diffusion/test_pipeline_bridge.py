@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Tests for the ARDiffusionKVState paged-attention pipeline bridge."""
 
 import pytest
@@ -117,7 +118,7 @@ def test_reset_clears_session_window():
     _prepare_and_commit(st, POS, 2)
     _prepare_and_commit(st, NEG, 1)
     assert st._committed[POS] == 2 * BLOCK and st._committed[NEG] == BLOCK
-    free_before = kv.manager.block_pool.get_num_free_blocks()
+    free_before = kv.cache_manager.get_num_free_blocks()
 
     st.reset()
 
@@ -125,7 +126,7 @@ def test_reset_clears_session_window():
     assert st._paged_pending == {POS: None, NEG: None}
     assert kv.window_block_ids(st.adapter(POS)) == []
     assert kv.window_block_ids(st.adapter(NEG)) == []
-    assert kv.manager.block_pool.get_num_free_blocks() > free_before
+    assert kv.cache_manager.get_num_free_blocks() > free_before
     _prepare_and_commit(st, POS, 1)
     assert len(kv.window_block_ids(st.adapter(POS))) == 1
 

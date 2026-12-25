@@ -132,7 +132,6 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.diffusion_kv.streaming import StreamingKVConfig
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
     from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerWorkerRegistry
-    from vllm_omni.experimental.ar_diffusion.kv_cache.reservation import KVExecutionRequest
 
 logger = init_logger(__name__)
 
@@ -150,11 +149,10 @@ _REQUEST_CHUNK_EXECUTE_METHODS = frozenset({"execute_model", "execute_model_batc
 
 
 @runtime_checkable
-class _KVReservationRunner(Protocol):
+class _StreamingKVRunner(Protocol):
     def streaming_kv_config(self, dp_rank: int | None) -> StreamingKVConfig | None: ...
     def retained_kv(self, owner: str) -> tuple[int, ...]: ...
     def kv_commits(self, metadata: dict[str, DiffusionKVMetadata]) -> dict[str, DiffusionKVCommit]: ...
-    def kv_execution_request(self, output: DiffusionSchedulerOutput) -> KVExecutionRequest: ...
     def bind_diffusion_kv_metadata(
         self, metadata: dict[str, DiffusionKVMetadata], requests: Sequence[OmniDiffusionRequest]
     ) -> AbstractContextManager[None]: ...
@@ -165,6 +163,15 @@ class _KVReservationRunner(Protocol):
 class _KVDispatch:
     commits: list[dict[str, DiffusionKVCommit]] = field(default_factory=list)
     failure: Exception | None = None
+    output: DiffusionOutput | BaseRunnerOutput | None = None
+
+    def returned_error(self, rid: str) -> bool:
+        if self.output is None:
+            return False
+        if isinstance(self.output, DiffusionOutput):
+            return bool(self.output.error)
+        entry = self.output.get_request_output(rid)
+        return bool(entry and entry.result and entry.result.error)
 
     def failed_batch(self, ids: Sequence[str]) -> BatchRunnerOutput:
         assert self.failure is not None
@@ -985,9 +992,9 @@ class DiffusionWorker:
             raise RuntimeError("Model runner must be initialized before Helios VAE warmup")
         self.model_runner.run_helios_vae_warmup()
 
-    def _kv_reservation_runner(self) -> _KVReservationRunner:
+    def _streaming_kv_runner(self) -> _StreamingKVRunner:
         runner = self.model_runner
-        if not isinstance(runner, _KVReservationRunner):
+        if not isinstance(runner, _StreamingKVRunner):
             raise RuntimeError("Model runner does not support Scheduler KV reservations")
         return runner
 
@@ -998,24 +1005,11 @@ class DiffusionWorker:
                 from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
 
                 dp_rank = get_data_parallel_rank()
-            return self._kv_reservation_runner().streaming_kv_config(dp_rank)
+            return self._streaming_kv_runner().streaming_kv_config(dp_rank)
 
         specs = _run_and_gather_rank_values("Streaming KV initialization", discover)
         self._requires_execution_kv = all(spec is not None for spec in specs)
         return specs
-
-    def get_kv_execution_requests(self, output: DiffusionSchedulerOutput) -> list[KVExecutionRequest]:
-        def demand():
-            new_reqs = output.scheduled_new_reqs
-            if len(new_reqs) > 1 and uses_rank_local_dp_concurrency(self.od_config):
-                from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
-
-                output.scheduled_new_reqs = [new_reqs[get_data_parallel_rank() % len(new_reqs)]]
-            return self._kv_reservation_runner().kv_execution_request(output)
-
-        requests = _run_and_gather_rank_values("AR KV reservation demand", demand)
-        self._requires_execution_kv = True
-        return requests
 
     @contextmanager
     def _bind_scheduled_kv(
@@ -1038,46 +1032,57 @@ class DiffusionWorker:
             return
         if isinstance(request, DiffusionSchedulerOutput):
             requests = [item.req for item in request.scheduled_new_reqs]
-            ids = request.scheduled_request_ids
+            ids = [item.request_id for item in request.scheduled_new_reqs]
+            if request.scheduled_cached_reqs.request_ids:
+                ids.extend(request.scheduled_cached_reqs.request_ids)
         else:
             requests = [request]
             ids = [request.request_id]
         metadata = batch.for_rank(self.rank)
-        runner = self._kv_reservation_runner()
+        runner = self._streaming_kv_runner()
         local_commit = {}
-        managed = all(item.owner_id is not None for item in metadata.values())
         bound = False
         try:
-            if metadata.keys() != set(ids):
+            if metadata.keys() != set(ids) or any(item.owner_id is None for item in metadata.values()):
                 raise ValueError("Mismatched Scheduler KV request identity")
             with runner.bind_diffusion_kv_metadata(metadata, requests):
                 bound = True
                 yield dispatch
-            if managed:
-                local_commit = runner.kv_commits(metadata)
+            local_commit = runner.kv_commits(metadata)
         except Exception as exc:
             dispatch.failure = exc
-            if not bound or not managed:
+            if not bound:
                 raise
         finally:
-            report = (dispatch.failure is None, local_commit)
-            reports = _all_gather_rank_values(report) if len(by_rank) > 1 else [report]
-            failed = any(
-                not ok and peer.keys() == metadata.keys() for (ok, _), peer in zip(reports, by_rank, strict=True)
+            # The runner can serialize a model error into its normal result.
+            # Preserve typed admission rejections and successful batch siblings.
+            local_failed = (
+                set(ids)
+                if dispatch.failure
+                else {rid for rid, commit in local_commit.items() if commit.admitted and dispatch.returned_error(rid)}
             )
-            if failed and bound and dispatch.failure is None:
-                dispatch.failure = RuntimeError("Diffusion KV execution failed on another Worker rank")
-            if not managed:
-                if failed and bound:
-                    runner.discard_execution_kv(ids, requests)
-                    assert dispatch.failure is not None
-                    raise dispatch.failure
-            elif any(not ok for ok, _ in reports):
-                # Every rank enters the cleanup collective, including ranks whose
-                # transport wait failed. A lost confirmation keeps pages occupied.
+            report = (local_failed, local_commit)
+            reports = _all_gather_rank_values(report) if len(by_rank) > 1 else [report]
+            failed = set().union(*(errors for errors, _ in reports))
+            affected = failed.intersection(ids)
+            for rid in affected - local_failed:
+                error = RuntimeError("Diffusion KV execution failed on another Worker rank")
+                if isinstance(dispatch.output, BaseRunnerOutput):
+                    entry = dispatch.output.get_request_output(rid)
+                    if entry is not None:
+                        entry.result = DiffusionOutput.from_exception(error)
+                        entry.finished = True
+                        continue
+                dispatch.failure = error
+            if failed:
+                # Every rank enters cleanup, including ranks whose transport wait
+                # failed. A lost confirmation keeps its pages occupied.
                 def retire():
-                    if failed and bound:
-                        runner.discard_execution_kv(ids, requests)
+                    if affected and bound:
+                        runner.discard_execution_kv(
+                            [rid for rid in ids if rid in affected],
+                            [req for req in requests if req.request_id in affected],
+                        )
                     return runner.kv_commits(metadata) if bound else {}
 
                 commits.extend(_run_and_gather_rank_values("Streaming KV retirement", retire))
@@ -1341,7 +1346,7 @@ class DiffusionWorker:
         frame = undo(session_id, expected_chunk_index) if callable(undo) else None
         result: dict[str, object] = {"frame_start": frame}
         if frame is not None and getattr(self, "_requires_execution_kv", False):
-            result["kv_retained"] = self._kv_reservation_runner().retained_kv(session_id)
+            result["kv_retained"] = self._streaming_kv_runner().retained_kv(session_id)
         return result
 
     def _get_weight_transfer_engine(self) -> WeightTransferEngine:
@@ -1627,7 +1632,7 @@ class DiffusionWorker:
                 kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
                 if diffusion_kv_metadata is not None:
                     kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
-                output = self.model_runner.execute_model(request, **kwargs)
+                output = dispatch.output = self.model_runner.execute_model(request, **kwargs)
             if profiler:
                 profiler.step()
 
@@ -1664,7 +1669,7 @@ class DiffusionWorker:
             ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
             batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
             with ctx, self._flashinfer_autotune_context(batch_requests):
-                output = self.model_runner.execute_model_batch(scheduler_output, od_config)
+                output = dispatch.output = self.model_runner.execute_model_batch(scheduler_output, od_config)
             if profiler:
                 profiler.step()
         if dispatch.failure is not None:
@@ -1689,7 +1694,7 @@ class DiffusionWorker:
                     new_request_ids=[new_req.req.request_id for new_req in new_reqs],
                 )
                 with ctx, tune_ctx:
-                    output = self.model_runner.execute_stepwise(scheduler_output)
+                    output = dispatch.output = self.model_runner.execute_stepwise(scheduler_output)
             except Exception:
                 # The engine terminates every scheduled request when execution raises.
                 for request_id in scheduler_output.scheduled_request_ids:

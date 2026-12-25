@@ -27,7 +27,6 @@ from vllm_omni.experimental.ar_diffusion.kv_cache import (
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache import paged_attention as paged_attention_module
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import KV_GATHER_ENV
-from vllm_omni.experimental.ar_diffusion.kv_cache.paged import ChunkWindowManager
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
@@ -1230,7 +1229,9 @@ def test_compaction_does_not_change_which_tokens_stay_resident(
     def resident_blocks_per_tick(compact: bool) -> tuple[list[set[int]], int]:
         with monkeypatch.context() as patch:
             if not compact:
-                patch.setattr(ChunkWindowManager, "compact_block_table", lambda self, request_id: 0)
+                patch.setattr(
+                    "vllm_omni.experimental.ar_diffusion.kv_cache.manager.compact_block_table", lambda spec, table: 0
+                )
             kv, st = make_state(
                 window_chunks=window_chunks,
                 sink_chunks=sink_chunks,
@@ -1367,33 +1368,20 @@ def test_the_shipped_geometry_reads_exactly_the_window_on_every_tick():
     assert len(widths) == 1, f"block table width varied across ticks: {sorted(widths)}"
 
 
-class _CountedBlockIds:
-    """Wraps a vLLM block manager's ``get_blocks`` and counts the block ids read.
+class _CountedBlockIds(list):
+    """Count scalar indexing, slices, and full iteration over a Worker table."""
 
-    Every path to a request's block ids goes through ``get_blocks``, so a copy of
-    the whole table is counted in full even if only a few entries are indexed.
-    """
+    reads = 0
 
-    def __init__(self, manager):
-        self.reads = 0
-        self._get_blocks = manager.get_blocks
+    def __getitem__(self, index):
+        result = super().__getitem__(index)
+        self.reads += len(result) if isinstance(index, slice) else 1
+        return result
 
-    def __call__(self, request_id):
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-
-        blocks = self._get_blocks(request_id)
-        return KVCacheBlocks(tuple([_CountedBlock(block, self) for block in group] for group in blocks.blocks))
-
-
-class _CountedBlock:
-    def __init__(self, block, counter: _CountedBlockIds):
-        self._block = block
-        self._counter = counter
-
-    @property
-    def block_id(self) -> int:
-        self._counter.reads += 1
-        return self._block.block_id
+    def __iter__(self):
+        for page in super().__iter__():
+            self.reads += 1
+            yield page
 
 
 @pytest.mark.cpu
@@ -1406,9 +1394,11 @@ def test_reading_the_window_touches_only_the_blocks_it_can_keep(monkeypatch):
     sink's blocks and the recent window's blocks can hold a kept token, so those
     are all the read may touch. Compaction is switched off here so the table
     grows to many times the window, and reads are counted where the ids leave
-    vLLM's block manager.
+    the Worker table.
     """
-    monkeypatch.setattr(ChunkWindowManager, "compact_block_table", lambda self, request_id: 0)
+    monkeypatch.setattr(
+        "vllm_omni.experimental.ar_diffusion.kv_cache.manager.compact_block_table", lambda spec, table: 0
+    )
     device = torch.device("cpu")
     kv, st = make_state(device=device, window_chunks=2, sink_chunks=1, chunk_size=RAGGED_CHUNK)
     reads: list[int] = []
@@ -1416,12 +1406,11 @@ def test_reading_the_window_touches_only_the_blocks_it_can_keep(monkeypatch):
     for _ in range(60):
         ctx = st.get_kv_caches(POS, seq_len=RAGGED_CHUNK, commit_current=True)[0].forward_ctx
         ctx.ensure_video_slots(device)
-        counted = _CountedBlockIds(kv.manager)
-        kv.manager.get_blocks = counted
-        try:
+        adapter = st.adapter(POS)
+        counted = _CountedBlockIds(kv.block_table(adapter))
+        with monkeypatch.context() as patch:
+            patch.setitem(kv.cache_manager._tables, adapter.request_id, counted)
             ctx.build_block_table(action_len=0, query_len=RAGGED_CHUNK, device=device)
-        finally:
-            del kv.manager.get_blocks
         reads.append(counted.reads)
         table_lengths.append(len(kv.block_table(st.adapter(POS))))
         st.commit_paged_context(POS)

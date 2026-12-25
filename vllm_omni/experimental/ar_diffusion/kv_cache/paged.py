@@ -12,19 +12,17 @@ Cosmos port) reuses unchanged. Three concerns live here:
   plus flat compatibility views for direct slot writes.
 * **Chunk-window eviction** — a sliding-window ``AttentionSpec`` whose unit is a
   *chunk* (``sliding_window = window_chunks * chunk_size``) plus a manager that
-  evicts at chunk boundaries. Memory policy / refcounting / ``null_block``
-  replacement stay in vLLM's ``BlockPool``; only the token-skip math is here.
+  evicts at chunk boundaries. Both Scheduler admission and Worker integer
+  tables use the same chunk geometry.
 """
 
 from __future__ import annotations
 
 import math
-from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -217,34 +215,6 @@ class ChunkWindowManager(SlidingWindowManager):
         # The chunk-window policy's window size, in tokens, taken from the
         # selected cache spec alongside the chunk geometry.
         self.sliding_window: int = self.kv_cache_spec.sliding_window
-        self.reserved_blocks: deque[KVCacheBlock] | dict[str, deque[KVCacheBlock]] | None = None
-
-    def allocate_new_blocks(self, request_id: str, num_tokens: int, num_tokens_main_model: int) -> list[KVCacheBlock]:
-        """Extend the local table with pages selected by the Scheduler."""
-        pages = self.reserved_blocks
-        if pages is None:
-            return super().allocate_new_blocks(request_id, num_tokens, num_tokens_main_model)
-        if isinstance(pages, dict):
-            if request_id not in pages:
-                raise RuntimeError(f"Missing Scheduler KV reservation for {request_id!r}")
-            pages = pages[request_id]
-        table = self.req_to_blocks[request_id]
-        count = -(-num_tokens // self.block_size) - len(table)
-        if count <= 0:
-            return []
-        # A rollout can turn the window several times. A reserved page becomes
-        # writable again only after native eviction or segment retirement.
-        selected = []
-        for _ in range(len(pages)):
-            page = pages[0]
-            pages.rotate(-1)
-            if page.ref_cnt == 0:
-                selected.append(page)
-                if len(selected) == count:
-                    self.block_pool.touch(selected)
-                    table.extend(selected)
-                    return selected
-        raise RuntimeError(f"Scheduler KV reservation exhausted for {request_id!r}, need {count} pages")
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         spec = self.kv_cache_spec
@@ -256,73 +226,41 @@ class ChunkWindowManager(SlidingWindowManager):
             reset_at_boundary=spec.reset_at_boundary,
         )
 
-    def compact_block_table(self, request_id: str) -> int:
-        """Remove the evicted gap after the sink; return its size in tokens.
-
-        Call only after commit/eviction, then shift the request's storage
-        position by the returned amount. Physical pages and model positions
-        are unchanged, including any allocated but not yet committed tail.
-
-        The gap starts where :meth:`remove_skipped_blocks` starts freeing: after
-        the sink's blocks, which are ``sink_chunks`` only while a frame is a
-        block. Its removal is also rounded down to a whole number of chunks.
-        Eviction snaps to chunk boundaries and reads its position in storage
-        coordinates, and paged attention reads each block's offset there too;
-        shifting storage by whole chunks *and* whole blocks leaves both exactly
-        as they were in model positions. When a frame is a block, every gap
-        already is one.
-        """
-        if self.enable_caching:
-            raise RuntimeError("AR block-table compaction requires prefix caching to be disabled")
-        blocks = self.req_to_blocks.get(request_id, [])
-        spec = self.kv_cache_spec
-        start = -(-(spec.sink_chunks * spec.chunk_size) // self.block_size)
-        end = start
-        while end < len(blocks) and blocks[end] == self._null_block:
-            end += 1
-        blocks_per_step = spec.chunk_size // math.gcd(spec.chunk_size, self.block_size)
-        end = start + (end - start) // blocks_per_step * blocks_per_step
-        if end == start:
-            return 0
-        del blocks[start:end]
-        if request_id in self.num_cached_block:
-            cached = self.num_cached_block[request_id]
-            self.num_cached_block[request_id] = min(cached, start) + max(0, cached - end)
-        return (end - start) * self.block_size
-
     def remove_skipped_blocks(
         self,
         request_id: str,
         total_computed_tokens: int,
         num_prompt_tokens: int | None = None,
     ) -> None:
-        """Free the middle gap while preserving the leading attention sink.
+        start, end = chunk_eviction_range(self.kv_cache_spec, total_computed_tokens)
+        if end > start:
+            self._remove_blocks_in_range(request_id, start, end)
 
-        ``sink_chunks`` counts frames while the block table is indexed in
-        blocks, so the sink is converted before it is used as an index. The two
-        were interchangeable while a frame was a block; this commit is what
-        separates them.
 
-        Neither boundary is guaranteed to land on a block edge -- 832x480 is
-        1560 tokens per frame against a 16-token block -- so a block can hold
-        the end of one frame and the start of the next. The sink end rounds up
-        so a straddling block stays protected, and the freed range ends on a
-        rounded-down boundary so only wholly-skipped blocks are released. Both
-        are exact when the sizes divide, which is every geometry that paged one
-        frame per block before.
-        """
-        del num_prompt_tokens
-        num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
-        if num_skipped_tokens <= 0:
-            return
-        sink_tokens = self.kv_cache_spec.sink_chunks * self.kv_cache_spec.chunk_size
-        first_live_block = -(-sink_tokens // self.block_size)
-        last_freed_block = (sink_tokens + num_skipped_tokens) // self.block_size
-        self._remove_blocks_in_range(
-            request_id,
-            first_live_block,
-            last_freed_block,
-        )
+def chunk_eviction_range(spec: ChunkWindowSpec, computed: int) -> tuple[int, int]:
+    """Protect straddling sink pages and retire only complete skipped pages."""
+    skipped = chunk_window_skipped_tokens(
+        computed,
+        chunk_size=spec.chunk_size,
+        sliding_window=spec.sliding_window,
+        sink_chunks=spec.sink_chunks,
+        reset_at_boundary=spec.reset_at_boundary,
+    )
+    sink = spec.sink_chunks * spec.chunk_size
+    return -(-sink // spec.block_size), (sink + skipped) // spec.block_size
+
+
+def compact_block_table(spec: ChunkWindowSpec, table: list[int]) -> int:
+    """Drop a null gap in whole chunks AND blocks, preserving model positions."""
+    start = -(-(spec.sink_chunks * spec.chunk_size) // spec.block_size)
+    end = start
+    while end < len(table) and table[end] == 0:
+        end += 1
+    step = spec.chunk_size // math.gcd(spec.chunk_size, spec.block_size)
+    count = (end - start) // step * step
+    if count:
+        del table[start : start + count]
+    return count * spec.block_size
 
 
 @dataclass(frozen=True, kw_only=True)

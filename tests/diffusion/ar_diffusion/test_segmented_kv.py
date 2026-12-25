@@ -96,9 +96,9 @@ def test_archive_replacement_is_atomic_and_uses_declared_pool(failure, monkeypat
     cache = make_cache()
     owner = make_state(cache)
     state = owner.segmented("main")
-    original_free = cache.manager.block_pool.get_num_free_blocks()
+    original_free = cache.cache_manager.get_num_free_blocks()
     old = append(state, (3, 5), offset=7)
-    free = cache.manager.block_pool.get_num_free_blocks()
+    free = cache.cache_manager.get_num_free_blocks()
 
     def layers():
         yield rows(9, 99), -rows(9, 99)
@@ -129,7 +129,7 @@ def test_archive_replacement_is_atomic_and_uses_declared_pool(failure, monkeypat
     assert not state.commit_active
     if failure != "none":
         assert state.handles == old
-        assert cache.manager.block_pool.get_num_free_blocks() == free
+        assert cache.cache_manager.get_num_free_blocks() == free
     state.prepare_layer_views(1, 0)
     for layer in range(2):
         empty = rows(0)
@@ -138,7 +138,7 @@ def test_archive_replacement_is_atomic_and_uses_declared_pool(failure, monkeypat
         torch.testing.assert_close(key[:-1], expected, rtol=0, atol=0)
         torch.testing.assert_close(value[:-1], -expected, rtol=0, atol=0)
     owner.close()
-    assert cache.manager.block_pool.get_num_free_blocks() == original_free
+    assert cache.cache_manager.get_num_free_blocks() == original_free
 
 
 def test_condition_rows_written_in_place_survive_assemble():
@@ -161,14 +161,14 @@ def test_condition_rows_written_in_place_survive_assemble():
 @pytest.mark.parametrize("lengths", [(1, 1), (15, 3), (17, 5)])
 def test_ragged_pages_match_dense_attention_without_padding(lengths):
     cache = make_cache()
-    free = cache.manager.block_pool.get_num_free_blocks()
+    free = cache.cache_manager.get_num_free_blocks()
     owner = make_state(cache)
     state = owner.segmented("main")
     # Uninitialized tails must never appear in exact-token history views.
     for pool in cache.blocks.key_pools + cache.blocks.value_pools:
         pool.fill_(float("nan"))
     handles = append(state, lengths, offset=2)
-    assert free - cache.manager.block_pool.get_num_free_blocks() == sum((n + 15) // 16 for n in lengths)
+    assert free - cache.cache_manager.get_num_free_blocks() == sum((n + 15) // 16 for n in lengths)
     for handle in handles:
         adapter = state._allocations[handle].adapter
         assert adapter.num_tokens == handle.num_tokens
@@ -187,7 +187,7 @@ def test_ragged_pages_match_dense_attention_without_padding(lengths):
         )
         torch.testing.assert_close(actual, reference)
     owner.close()
-    assert cache.manager.block_pool.get_num_free_blocks() == free
+    assert cache.cache_manager.get_num_free_blocks() == free
 
 
 def test_commit_validation_does_not_publish_or_evict_before_peer_agreement():
@@ -195,7 +195,7 @@ def test_commit_validation_does_not_publish_or_evict_before_peer_agreement():
     owner = make_state(cache)
     state = owner.segmented("main")
     old = append(state, (3, 5), offset=7)
-    free = cache.manager.block_pool.get_num_free_blocks()
+    free = cache.cache_manager.get_num_free_blocks()
     state.prepare_layer_views(6, 2)
     pending = state.begin_commit((2, 4))
     for layer in range(cache.num_layers):
@@ -205,7 +205,7 @@ def test_commit_validation_does_not_publish_or_evict_before_peer_agreement():
     assert state.handles == old and state.history_tokens == 8 and state.commit_active
     state.rollback()
     assert state.handles == old
-    assert cache.manager.block_pool.get_num_free_blocks() == free
+    assert cache.cache_manager.get_num_free_blocks() == free
     owner.close()
 
 
@@ -230,7 +230,7 @@ def test_failed_clean_layer_rolls_back_without_publishing_or_leaking():
     owner = make_state(cache)
     state = owner.segmented("main")
     old = append(state, (3, 5), offset=7)
-    free = cache.manager.block_pool.get_num_free_blocks()
+    free = cache.cache_manager.get_num_free_blocks()
     state.prepare_layer_views(6, 2)
     pending = state.begin_commit((2, 4))
     state.assemble(0, rows(2), rows(2), rows(6, 99), rows(6, 99))
@@ -240,7 +240,7 @@ def test_failed_clean_layer_rolls_back_without_publishing_or_leaking():
     assert state.handles == old
     state.rollback()
     state.rollback()
-    assert cache.manager.block_pool.get_num_free_blocks() == free
+    assert cache.cache_manager.get_num_free_blocks() == free
     state.prepare_layer_views(2, 0)
     key, _ = state.assemble(0, rows(0), rows(0), rows(2), rows(2))
     torch.testing.assert_close(key[:8], rows(8, 7))
@@ -251,7 +251,7 @@ def test_mid_allocation_failure_frees_only_pending_segments(monkeypatch):
     cache = make_cache()
     state = make_state(cache).segmented("main")
     old = append(state, (3, 5))
-    free = cache.manager.block_pool.get_num_free_blocks()
+    free = cache.cache_manager.get_num_free_blocks()
     allocate = cache.allocate_token_slots
     calls = 0
 
@@ -268,7 +268,7 @@ def test_mid_allocation_failure_frees_only_pending_segments(monkeypatch):
         state.begin_commit((3, 4))
     assert state.handles == old
     assert not state.commit_active
-    assert cache.manager.block_pool.get_num_free_blocks() == free
+    assert cache.cache_manager.get_num_free_blocks() == free
     assert len(cache._adapters) == 3  # Canonical branch and its two old segments.
 
 
@@ -308,7 +308,7 @@ def test_thirteen_windows_exact_sink_recent_and_periodic_modality_reset():
     cache = make_cache()
     owner = make_state(cache)
     state = owner.segmented("main")
-    free = cache.manager.block_pool.get_num_free_blocks()
+    free = cache.cache_manager.get_num_free_blocks()
     phases: list[tuple[SegmentHandle, ...]] = []
     expected = {}
     for window in range(13):
@@ -337,22 +337,22 @@ def test_thirteen_windows_exact_sink_recent_and_periodic_modality_reset():
             torch.testing.assert_close(key[: state.history_tokens], torch.cat([expected[h] for h in state.handles]))
             assert len(state.handles) <= 5
             assert len(cache._adapters) <= 6
-            assert free - cache.manager.block_pool.get_num_free_blocks() <= SPEC.retained_blocks(cache.block_size)
+            assert free - cache.cache_manager.get_num_free_blocks() <= SPEC.retained_blocks(cache.block_size)
     owner.close()
-    assert cache.manager.block_pool.get_num_free_blocks() == free
+    assert cache.cache_manager.get_num_free_blocks() == free
 
 
 @pytest.mark.parametrize("operation", ["close", "reset"])
 def test_session_lifecycle_releases_pending_and_committed(operation):
     cache = make_cache()
     owner = make_state(cache)
-    free = cache.manager.block_pool.get_num_free_blocks()
+    free = cache.cache_manager.get_num_free_blocks()
     state = owner.segmented("main")
     append(state, (3, 5))
     state.prepare_layer_views(7, 0)
     state.begin_commit((2, 5))
     getattr(owner, operation)()
-    assert cache.manager.block_pool.get_num_free_blocks() == free
+    assert cache.cache_manager.get_num_free_blocks() == free
     with pytest.raises(RuntimeError, match="closed"):
         state.prepare_layer_views(1, 0)
     if operation == "reset":
@@ -424,7 +424,7 @@ def test_segments_larger_than_the_frame_window_keep_every_row():
     assert cache.spec.sliding_window == 32
     owner = make_state(cache)
     state = owner.segmented("main")
-    free = cache.manager.block_pool.get_num_free_blocks()
+    free = cache.cache_manager.get_num_free_blocks()
     first = append(state, (130, 4860), offset=3)
     second = append(state, (117, 4050), offset=12, retain=lambda new: first + new)
     state.prepare_layer_views(2, 0)
@@ -438,7 +438,7 @@ def test_segments_larger_than_the_frame_window_keep_every_row():
     key, _ = state.assemble(0, rows(0), rows(0), rows(2), rows(2))
     torch.testing.assert_close(key[:9027], torch.cat((rows(4990, 3)[130:], rows(4167, 12))))
     owner.close()
-    assert cache.manager.block_pool.get_num_free_blocks() == free
+    assert cache.cache_manager.get_num_free_blocks() == free
 
 
 def test_initial_peer_allocation_failure_releases_successful_rank_storage(monkeypatch):

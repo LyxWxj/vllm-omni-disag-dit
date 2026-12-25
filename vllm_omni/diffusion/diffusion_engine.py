@@ -15,7 +15,6 @@ import time
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from functools import partial
 from types import AsyncGeneratorType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -545,26 +544,13 @@ class DiffusionEngine:
                 specs = self.executor.collective_rpc(
                     "get_streaming_kv_configs", unique_reply_rank=0, exec_all_ranks=True
                 )
+                if not specs:
+                    raise ValueError("Missing rank-local KV configuration")
                 if all(spec is None for spec in specs):
-                    self.execute_fn = partial(self._execute_with_kv_reservation, self.execute_fn)
-                elif any(spec is None for spec in specs):
+                    return
+                if any(spec is None for spec in specs):
                     raise ValueError("Inconsistent streaming KV capabilities across ranks")
-                else:
-                    self.scheduler.initialize_streaming_kv(specs)
-
-    def _execute_with_kv_reservation(
-        self, execute: Callable[[DiffusionSchedulerOutput], BaseRunnerOutput], output: DiffusionSchedulerOutput
-    ) -> BaseRunnerOutput:
-        from vllm_omni.experimental.ar_diffusion.kv_cache.reservation import KVExecutionRequest
-
-        requests = self.executor.collective_rpc(
-            "get_kv_execution_requests",
-            args=(KVExecutionRequest.probe(output),),
-            unique_reply_rank=0,
-            exec_all_ranks=True,
-        )
-        with self.scheduler.reserve_execution_kv(output, requests):
-            return execute(output)
+                self.scheduler.initialize_streaming_kv(specs)
 
     def _log_execution_mode(self, od_config: OmniDiffusionConfig) -> None:
         if self.execution_mode == DiffusionExecutionMode.REQUEST_BATCH:

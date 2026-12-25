@@ -20,7 +20,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache import (
     ChunkWindowManager,
     ChunkWindowSpec,
     allocate_kv_pool_with_views,
-    build_kv_manager,
+    build_kv_config,
     compute_num_blocks,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
@@ -50,8 +50,8 @@ def make_spec(*, chunk_size=BLOCK, window_chunks=2, sink_chunks=0, reset_at_boun
 
 
 def test_group_uses_chunk_window_manager_with_spec_window_admission():
-    mgr = build_kv_manager(make_spec(), ["layer0", "layer1"], num_blocks=16, max_model_len=1024)
-    (group,) = mgr.kv_cache_config.kv_cache_groups
+    config = build_kv_config(make_spec(), ["layer0", "layer1"], num_blocks=16)
+    (group,) = config.kv_cache_groups
     assert group.manager_cls is ChunkWindowManager
     assert group.layer_names == ["layer0", "layer1"]
     assert group.manager_config.params == ChunkWindowManager.Params(sliding_window=2 * BLOCK)
@@ -382,7 +382,12 @@ def test_build_manager_allocate_free_roundtrip():
     attribute the manager reads, allocate_slots/free would raise here.
     """
     spec = make_spec()
-    mgr = build_kv_manager(spec, ["layer0"], num_blocks=16, max_model_len=1024)
+    from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
+
+    config = build_kv_config(spec, ["layer0"], num_blocks=16)
+    mgr = DiffusionKVCacheManager(
+        config, max_model_len=1024, scheduler_block_size=spec.block_size, hash_block_size=spec.block_size
+    ).native_manager
     free_before = mgr.block_pool.get_num_free_blocks()
 
     adapter = ARDiffusionRequestAdapter("req-0", chunk_size=BLOCK)

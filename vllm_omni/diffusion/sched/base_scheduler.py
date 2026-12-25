@@ -6,8 +6,7 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Iterable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Iterable, Sequence
 from dataclasses import fields
 from typing import TYPE_CHECKING
 
@@ -61,7 +60,6 @@ from vllm_omni.lora.utils import build_lora_batch_key
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 
-    from vllm_omni.experimental.ar_diffusion.kv_cache.reservation import KVExecutionRequest
 
 logger = init_logger(__name__)
 
@@ -99,9 +97,7 @@ class BaseScheduler(ABC):
         self._finished_req_ids: set[str] = set()
         self.max_num_running_reqs: int = 1
         self._prefetch_enabled: bool = False
-        self._diffusion_kv_manager: DiffusionKVCacheManager | None = None
-        self.streaming_kv: StreamingKVAllocation | None = None
-        self._execution_kv_managers: list[DiffusionKVCacheManager] = []
+        self._kv_allocation: DiffusionKVCacheManager | StreamingKVAllocation | None = None
         self._kv_connector: KVConnectorBase_V1 | None = None
         self._kv_transfer_request_ids: set[str] = set()
         self._kv_finished_request_ids: set[str] = set()
@@ -150,7 +146,7 @@ class BaseScheduler(ABC):
                 raise ValueError("paged_scheduler Diffusion KV requires native scheduler/hash block sizes")
             if kv_vllm_config is None:
                 raise ValueError("paged_scheduler Diffusion KV requires the native VllmConfig used for cache sizing")
-            self._diffusion_kv_manager = DiffusionKVCacheManager(
+            self._kv_allocation = DiffusionKVCacheManager(
                 kv_cache_config,
                 max_model_len=kv_vllm_config.model_config.max_model_len,
                 scheduler_block_size=scheduler_block_size,
@@ -174,7 +170,7 @@ class BaseScheduler(ABC):
                 )
             ):
                 raise ValueError("dense_legacy Scheduler received unexpected Diffusion KV cache initialization state")
-            self._diffusion_kv_manager = None
+            self._kv_allocation = None
         from vllm_omni.diffusion.diffusion_kv.kv_connector import create_scheduler_kv_connector
 
         self._kv_connector = create_scheduler_kv_connector(od_config, kv_cache_config, kv_vllm_config)
@@ -222,6 +218,14 @@ class BaseScheduler(ABC):
         logger.debug("%s add_request: %s (waiting=%d)", self.__class__.__name__, request_id, len(self._waiting))
         return request_id
 
+    @property
+    def streaming_kv(self) -> StreamingKVAllocation | None:
+        return self._kv_allocation if isinstance(self._kv_allocation, StreamingKVAllocation) else None
+
+    @property
+    def _diffusion_kv_manager(self) -> DiffusionKVCacheManager | None:
+        return None if isinstance(self._kv_allocation, StreamingKVAllocation) else self._kv_allocation
+
     def initialize_streaming_kv(self, specs: Sequence[StreamingKVConfig]) -> None:
         if not specs or (self.od_config is not None and len(specs) != (self.od_config.num_gpus or 1)):
             raise ValueError("Missing rank-local KV configuration")
@@ -229,7 +233,7 @@ class BaseScheduler(ABC):
             raise ValueError("Streaming and native KV cannot own the same stage")
         if self.streaming_kv is not None:
             self.streaming_kv.close()
-        self.streaming_kv = StreamingKVAllocation(specs)
+        self._kv_allocation = StreamingKVAllocation(specs)
 
     def schedule(self) -> DiffusionSchedulerOutput:
         scheduled_new_reqs: list[NewRequestData] = []
@@ -413,35 +417,6 @@ class BaseScheduler(ABC):
         self._finished_req_ids.clear()
         self._kv_finished_request_ids.clear()
         return scheduler_output
-
-    @contextmanager
-    def reserve_execution_kv(
-        self, output: DiffusionSchedulerOutput, requests: Sequence[KVExecutionRequest]
-    ) -> Iterator[None]:
-        """Reserve atomically across physical Worker pools, including cached steps."""
-        output.kv_metadata_by_rank = ()
-        if not requests or (self.od_config is not None and len(requests) != (self.od_config.num_gpus or 1)):
-            raise ValueError("Missing rank-local KV execution request")
-        managers = self._execution_kv_managers
-        with ExitStack() as stack:
-            by_rank = []
-            for rank, request in enumerate(requests):
-                config = request.config
-                if len(config.kv_cache_groups) != 1:
-                    raise ValueError("Streaming diffusion KV requires one block group per Worker")
-                if rank == len(managers) or managers[rank].native_manager.kv_cache_config != config:
-                    size = config.kv_cache_groups[0].block_size
-                    manager = DiffusionKVCacheManager(
-                        config, max_model_len=config.num_blocks * size, scheduler_block_size=size, hash_block_size=size
-                    )
-                    if rank < len(managers):
-                        managers[rank].close()
-                        managers[rank] = manager
-                    else:
-                        managers.append(manager)
-                by_rank.append(request.reserve(managers[rank], stack))
-            output.kv_metadata_by_rank = tuple(by_rank)
-            yield
 
     def _try_native_prefetch(self) -> None:
         if not self._running or not self._waiting or self._native_prefetch_request_id is not None:
@@ -699,15 +674,9 @@ class BaseScheduler(ABC):
 
         shutdown_kv_connector(scheduler_connector=self._kv_connector)
         self._kv_connector = None
-        if self.streaming_kv is not None:
-            self.streaming_kv.close()
-            self.streaming_kv = None
-        for manager in self._execution_kv_managers:
-            manager.close()
-        self._execution_kv_managers.clear()
-        if self._diffusion_kv_manager is not None:
-            self._diffusion_kv_manager.close()
-            self._diffusion_kv_manager = None
+        if self._kv_allocation is not None:
+            self._kv_allocation.close()
+            self._kv_allocation = None
         self._reset_kv_transfer_state()
 
     def _finish_requests(

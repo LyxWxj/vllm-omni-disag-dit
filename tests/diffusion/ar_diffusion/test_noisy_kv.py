@@ -88,7 +88,7 @@ def test_reset_releases_active_and_persistent_tables():
     assert set(manager.active_histories) == {"B"}
     state.reset_all()
     assert not manager.sequences and not manager.histories and not manager.active_histories
-    assert manager.native_manager.block_pool.get_num_free_blocks() == cache.capacity
+    assert manager.get_num_free_blocks() == cache.capacity
 
 
 def test_ring_admission_failure_preserves_existing_table():
@@ -103,7 +103,7 @@ def test_ring_admission_failure_preserves_existing_table():
     state.finish_request("A")
     state.begin_request("B", _history_plan(), chunk_tokens=4)
     state.finish_request("B")
-    assert cache.cache_manager.native_manager.block_pool.get_num_free_blocks() == cache.capacity
+    assert cache.cache_manager.get_num_free_blocks() == cache.capacity
 
 
 def test_same_step_planes_share_a_table_and_keep_independent_values():
@@ -395,7 +395,7 @@ def test_same_step_tables_stay_bounded_across_layers_and_requests(groups):
         a, b = (cache.noisy.policy(req).block_ids for req in ("A", "B"))
         assert len(a) == len(b) == 20
         assert set(a).isdisjoint(b)
-        assert cache.cache_manager.native_manager.block_pool.get_num_free_blocks() == 0
+        assert cache.cache_manager.get_num_free_blocks() == 0
     for tick in range(plan.num_ticks):
         for rank, state in enumerate(states):
             task = plan.task(tick, rank)

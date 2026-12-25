@@ -30,7 +30,7 @@ request cache. Each layer exposes K and V pages as
 available when their strides permit a zero-copy reshape. Native diffusion
 caches retain their backend-selected tensor layout and expose strided K/V
 views over the same allocation. Chunk-window and NoisyKV lifecycle policies
-select logical block IDs from the same native block table.
+select logical block IDs from Scheduler-supplied page tables.
 `DiffusionKVBlockStorage.slot_views` supplies the flat views for AR and NoisyKV
 writers. Native views use the backend's resolved layout.
 
@@ -55,11 +55,15 @@ sink copies and transport. Scratch pages and private superpage boundaries
 follow the managed pages in the allocation. Staging and cross-attention
 buffers have their own lifetimes.
 
-`DiffusionKVWorkerState` tracks session histories, active calls and local
-sequence tables. Its native vLLM tables handle refcounts, eviction and
-compaction. `get_or_create_history` maintains the session LRU. Runner unload
-drains active histories before releasing backend storage. A failed transport
-wait leaves the history and tensors available for a cleanup retry.
+DiffusionKVWorkerState keeps Worker-side session histories, active
+operations and integer block tables. It does not allocate physical KV blocks.
+The Scheduler-owned manager tracks block reference counts, eviction and
+physical availability. The Worker consumes the ordered page IDs assigned to a
+dispatch. A page becomes writable after its previous window, segment or ring
+retires. Window compaction shifts table offsets by whole chunks and pages.
+Runner unload drains active histories before releasing backend storage. A
+failed transport wait leaves the history and tensors available for a cleanup
+retry.
 
 ## Scheduler reservations
 
@@ -101,7 +105,7 @@ temporary references. Successful session cleanup retires persistent references.
 For NoisyKV, the ring and optional clean sink use one table across all
 layers and Planes. Concurrent sessions have separate tables. When ephemeral
 requests outnumber the in-flight limit, they share a reservation sized for
-the largest concurrently admissible rings. Local refcounts keep live rings
+the largest concurrently admissible rings. The Worker keeps live rings
 disjoint. Attention expands a chunk block into kernel pages and the Cell plan
 determines when a ring entry may be overwritten.
 

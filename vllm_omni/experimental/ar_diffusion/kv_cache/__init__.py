@@ -7,7 +7,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KV
 from vllm_omni.experimental.ar_diffusion.kv_cache.manager import (
     ARDiffusionKVCache,
     ARDiffusionRequestAdapter,
-    build_kv_manager,
+    build_kv_config,
     compute_num_blocks,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
@@ -40,7 +40,7 @@ __all__ = [
     "KVCacheLifecycle",
     "allocate_kv_pool_with_views",
     "ar_diffusion_paged_attention",
-    "build_kv_manager",
+    "build_kv_config",
     "chunk_slot_mapping",
     "compute_num_blocks",
     "compute_slot_mapping",

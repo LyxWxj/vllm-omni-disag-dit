@@ -178,9 +178,7 @@ def test_worker_state_owns_real_backend_history_and_release(kind):
     assert not manager.histories
     assert not manager.active_histories
     assert not manager.sequences
-    assert (
-        manager.native_manager.block_pool.get_num_free_blocks() == manager.native_manager.kv_cache_config.num_blocks - 1
-    )
+    assert manager.get_num_free_blocks() == manager.num_blocks - 1
 
 
 @pytest.mark.parametrize("close", [False, True])
@@ -207,7 +205,7 @@ def test_worker_state_wait_failure_preserves_tables_until_retry(close):
     assert not cache.noisy.transport._pending_recv
     manager.close()
     assert not manager.histories and not manager.active_histories
-    assert manager.native_manager.block_pool.get_num_free_blocks() == cache.capacity
+    assert manager.get_num_free_blocks() == cache.capacity
 
 
 def test_paged_backend_stale_boundary_and_closed_rules():

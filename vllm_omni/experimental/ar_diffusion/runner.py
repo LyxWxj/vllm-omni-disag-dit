@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from functools import partial
@@ -38,7 +38,6 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVCon
 from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVState
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import visible_window_blocks
-from vllm_omni.experimental.ar_diffusion.kv_cache.reservation import KVExecutionRequest, KVReservationTarget
 from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import ARKVSchedule, NoisyKVSchedule, request_session
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
@@ -182,7 +181,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             if not isinstance(self.pipeline, SupportsNoisyKVSchedule):
                 raise TypeError("Scheduler-managed Noisy KV requires ar_diffusion_kv_planner()")
             policy = NoisyKVSchedule(self.pipeline.ar_diffusion_kv_planner())
-            return StreamingKVConfig(cache.manager.kv_cache_config, policy, cache.max_batch_size, dp_rank)
+            return StreamingKVConfig(cache.kv_cache_config, policy, cache.max_batch_size, dp_rank)
         spec = self._ar_diffusion_kv_cache_spec
         assert spec is not None
 
@@ -209,7 +208,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             spec.multi_block_rollout or spec.segmented is not None,
             self.od_config.step_execution,
         )
-        return StreamingKVConfig(cache.manager.kv_cache_config, window, dp_rank=dp_rank)
+        return StreamingKVConfig(cache.kv_cache_config, window, dp_rank=dp_rank)
 
     def retained_kv(self, owner: str) -> tuple[int, ...]:
         state = self._sessions.get(owner)
@@ -234,47 +233,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             )
         return commits
 
-    def kv_execution_request(self, output: DiffusionSchedulerOutput) -> KVExecutionRequest:
-        cache = self.kv_cache
-        assert cache is not None
-        config = cache.manager.kv_cache_config
-        spec = self._ar_diffusion_kv_cache_spec
-        assert spec is not None
-        resident = frozenset(page for state in self._sessions.values() for page in state.resident_block_ids())
-        (request_id,) = output.scheduled_request_ids
-        owner = request_id
-        frames = cache.frames_per_block
-        reset = False
-        if output.scheduled_new_reqs:
-            req = output.scheduled_new_reqs[0].req
-            frames += spec.prefill_frames
-            if not self.od_config.step_execution or not req.use_step_execution:
-                try:
-                    owner, extra, tick = self._request_session(req)
-                except ARDiffusionRequestRejectedError:
-                    # Let normal admission produce its typed error without touching the old session.
-                    return KVExecutionRequest(config, resident, (KVReservationTarget(request_id, 0),))
-                reset = tick.reset if tick is not None else bool(extra.get("reset"))
-        session = self._sessions.get(owner)
-        reuse = reset or spec.multi_block_rollout or spec.segmented is not None
-        if session is None and len(self._sessions) >= self._session_capacity:
-            session = next(iter(self._sessions.values()))
-            reuse = True
-        reusable = tuple(session.resident_block_ids()) if reuse and session is not None else ()
-        if spec.segmented is not None:
-            count = spec.segmented.retained_blocks(cache.block_size) + spec.segmented.pending_blocks(cache.block_size)
-        else:
-            count = -(-(cache.spec.chunk_size * frames) // cache.block_size)
-            if spec.multi_block_rollout:
-                count += visible_window_blocks(
-                    chunk_size=cache.spec.chunk_size,
-                    block_size=cache.block_size,
-                    sink_tokens=cache.spec.sink_chunks * cache.spec.chunk_size,
-                    window_tokens=cache.spec.sliding_window,
-                )
-        target = KVReservationTarget(request_id, cache.num_local_kv_branches * count, reusable)
-        return KVExecutionRequest(config, resident, (target,))
-
     @contextmanager
     def bind_diffusion_kv_metadata(
         self, metadata: dict[str, DiffusionKVMetadata], requests: Sequence[OmniDiffusionRequest]
@@ -283,12 +241,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         cache = self.kv_cache
         assert cache is not None
         self._kv_rejected = False
-        window = cache.manager.coordinator.single_type_managers[0]
-        pages = cache.manager.block_pool.blocks
-        bindings = {req.request_id: kv_request_binding(req) for req in requests} if cache.noisy is not None else {}
-        tables = {}
         installed = cache.diffusion_kv_backend.install_block_tables(
-            metadata, num_blocks=len(pages), block_size=cache.spec.block_size
+            metadata, num_blocks=cache.num_blocks, block_size=cache.spec.block_size
         )
         if cache.noisy is None:
             (item,) = metadata.values()
@@ -299,33 +253,31 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 except ARDiffusionRequestRejectedError:
                     # The pipeline returns the typed rejection before admission.
                     pass
-            if item.owner_id is not None and item.owner_id != expected:
+            if item.owner_id != expected:
                 raise ValueError("AR KV owner mismatch")
-            if (
-                item.owner_id is not None
-                and self.retained_kv(item.retiring_owner or expected) != item.retained_block_ids
-            ):
+            if self.retained_kv(item.retiring_owner or expected) != item.retained_block_ids:
                 raise ValueError("AR KV history differs from the Scheduler table")
-        for request_id, ids in installed.items():
-            owner = request_id
-            if cache.noisy is not None:
-                binding = bindings[request_id]
-                owner = binding.owner
-                if metadata[request_id].owner_id not in (None, owner):
-                    raise ValueError("Noisy KV owner mismatch")
-                if not binding.reset and owner in cache.cache_manager.sequences:
-                    if cache.noisy.policy(owner).block_ids != tuple(ids):
-                        raise ValueError("Noisy KV continuation does not match the reserved table")
-            tables[owner] = deque(pages[i] for i in ids)
-        if cache.noisy is not None:
-            window.reserved_blocks = tables
-        else:
-            # A single AR execution can create many branch and segment adapters.
-            (window.reserved_blocks,) = tables.values()
-        try:
+            # All local branches and immutable segments share one execution.
+            with cache.cache_manager.bind_pages(installed[item.request_id]):
+                yield
+            return
+
+        tables = {}
+        for req in requests:
+            binding = kv_request_binding(req)
+            owner = binding.owner
+            item = metadata[req.request_id]
+            if item.owner_id != owner or owner in tables:
+                raise ValueError("Noisy KV owner mismatch")
+            ids = installed[req.request_id]
+            retained = cache.noisy.policy(owner).block_ids if owner in cache.cache_manager.sequences else ()
+            if retained != item.retained_block_ids or (retained and not binding.reset and retained != ids):
+                raise ValueError("Noisy KV continuation does not match the reserved table")
+            tables[owner] = ids
+        if len(tables) != len(metadata):
+            raise ValueError("Missing Noisy KV request binding")
+        with cache.cache_manager.bind_pages(tables):
             yield
-        finally:
-            window.reserved_blocks = None
 
     def discard_execution_kv(self, request_ids: Sequence[str], requests: Sequence[OmniDiffusionRequest]) -> None:
         """Discard only the histories touched by an incomplete distributed execution."""
@@ -1047,7 +999,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             logger.info("AR-Diffusion pipeline provides no warmup requests; skipping rollout warmup")
             return
         sid = self._WARMUP_SID
-        free_before = self.kv_cache.manager.block_pool.get_num_free_blocks()
+        free_before = self.kv_cache.cache_manager.get_num_free_blocks()
         try:
             for request in self.pipeline.ar_diffusion_warmup_requests(sid):
                 self.execute_model(request)
@@ -1061,7 +1013,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 suppress_errors=True,
             )
             self._perf_e2e_times.clear()
-            free_after = self.kv_cache.manager.block_pool.get_num_free_blocks()
+            free_after = self.kv_cache.cache_manager.get_num_free_blocks()
             if free_after != free_before:
                 logger.warning(
                     "AR-Diffusion warmup did not restore the KV pool (free %d -> %d)",

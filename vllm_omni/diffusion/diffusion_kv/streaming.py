@@ -63,7 +63,9 @@ class StreamingKVPool:
         self.history: OrderedDict[str, tuple[int, ...]] = OrderedDict()
         self.pending: dict[str, DiffusionKVRequirement] = {}
         self.cancelled: set[str] = set()
-        self.generations: dict[str, int] = {}
+        # Keep an immutable record independent of mutable Worker metadata,
+        # including when the executor shares the Scheduler's address space.
+        self.reservations: dict[str, tuple[int, frozenset[int]]] = {}
 
     def release(self, owner: str) -> None:
         pages = self.history.pop(owner, ())
@@ -105,6 +107,8 @@ class StreamingKVPool:
             items = output.scheduled_new_reqs
             output = replace(output, scheduled_new_reqs=[items[self.spec.dp_rank % len(items)]])
         targets = self.spec.policy.requirements(output, self.history)
+        if [t.request_id for t in targets] != output.scheduled_request_ids:
+            raise DiffusionKVAdmissionError("Missing streaming KV requirements for scheduled requests")
         if len({t.owner_id for t in targets}) != len(targets):
             raise DiffusionKVAdmissionError("Duplicate KV owner in streaming diffusion batch")
         self.pending = {t.request_id: t for t in targets}
@@ -124,29 +128,30 @@ class StreamingKVPool:
             self.manager.free_request(rid)
         self.pending.clear()
         self.cancelled.clear()
-        self.generations.clear()
+        self.reservations.clear()
 
     def validate(self, metadata: DiffusionKVMetadata, commit: DiffusionKVCommit) -> None:
         target = self.pending[metadata.request_id]
         pages = commit.block_ids
-        allowed = set(metadata.sequences[0].block_ids[0]).union(metadata.retained_block_ids)
+        generation, allowed = self.reservations[metadata.request_id]
         if (
             commit.request_id != target.request_id
             or commit.owner_id != target.owner_id
-            or commit.allocation_generation != self.generations.get(commit.request_id)
+            or commit.allocation_generation != generation
             or commit.allocation_generation != metadata.allocation_generation
+            or any(type(page) is not int for page in pages)
             or len(set(pages)) != len(pages)
             or not allowed.issuperset(pages)
-            or (target.temporary and pages)
+            or (target.temporary and (pages or commit.keep_owner))
         ):
             raise RuntimeError("Invalid streaming KV commit")
 
     def commit(self, commit: DiffusionKVCommit) -> None:
         target = self.pending[commit.request_id]
-        if commit.request_id in self.cancelled:
-            self.release(target.owner_id)
-            return
         if not commit.admitted:
+            return
+        if commit.request_id in self.cancelled:
+            self.release(target.victim or target.owner_id)
             return
         pool = self.manager.native_manager.block_pool
         owner = target.owner_id
@@ -192,7 +197,13 @@ class StreamingKVAllocation:
         try:
             output.kv_metadata_by_rank = tuple(pool.reserve(output) for pool in self.pools)
             for pool, tables in zip(self.pools, output.kv_metadata_by_rank, strict=True):
-                pool.generations = {rid: item.allocation_generation for rid, item in tables.items()}
+                pool.reservations = {
+                    rid: (
+                        item.allocation_generation,
+                        frozenset(item.sequences[0].block_ids[0]).union(item.retained_block_ids),
+                    )
+                    for rid, item in tables.items()
+                }
         except Exception:
             for pool in self.pools:
                 pool.rollback()
@@ -210,10 +221,12 @@ class StreamingKVAllocation:
                 commits = getattr(results, "kv_commits", ()) or (entry.kv_commits if entry is not None else ())
                 if not commits and entry is not None and entry.result is not None:
                     commits = entry.result.kv_commits
-                if not commits:
+                if len(commits) != len(self.pools) or rid not in commits[rank]:
                     # Lost replies cannot establish that Worker transport retired.
                     # Quarantine the outstanding pages until explicit cleanup.
                     raise RuntimeError(f"Missing streaming KV commit for {rid!r}")
+                if metadata.request_id != rid:
+                    raise RuntimeError("Mismatched streaming KV dispatch")
                 commit = commits[rank][rid]
                 pool.validate(metadata, commit)
                 updates.append((pool, commit))

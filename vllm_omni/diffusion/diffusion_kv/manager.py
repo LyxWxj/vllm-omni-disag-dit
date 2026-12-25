@@ -33,12 +33,10 @@ class DiffusionKVAdmissionError(ValueError):
     """A request-specific KV admission failure safe to return to the caller."""
 
 
-class DiffusionKVSequenceState:
-    """Track native sequence tables shared by Scheduler admission and Worker history views."""
+class _SequenceRegistry:
+    """Reject duplicate activation and stale handles on either side of a dispatch."""
 
-    def __init__(self, native_manager: KVCacheManager, allocation_policy: NativeSequenceKVPolicy | None = None) -> None:
-        self.native_manager = native_manager
-        self._allocation_policy = allocation_policy or NativeSequenceKVPolicy()
+    def __init__(self) -> None:
         self.sequences: dict[str, DiffusionKVSequence] = {}
 
     def register_sequence(self, sequence: DiffusionKVSequence) -> None:
@@ -50,6 +48,15 @@ class DiffusionKVSequenceState:
         """Validate an adapter against the manager's active sequence registry."""
         if self.sequences.get(sequence.request_id) is not sequence:
             raise RuntimeError(f"Diffusion KV request {sequence.request_id!r} has no matching active adapter")
+
+
+class DiffusionKVSequenceState(_SequenceRegistry):
+    """Scheduler-owned native sequence tables."""
+
+    def __init__(self, native_manager: KVCacheManager, allocation_policy: NativeSequenceKVPolicy | None = None) -> None:
+        self.native_manager = native_manager
+        self._allocation_policy = allocation_policy or NativeSequenceKVPolicy()
+        super().__init__()
 
     def allocate(
         self,
@@ -79,13 +86,95 @@ class DiffusionKVSequenceState:
             self.release(sequence)
 
 
-class DiffusionKVWorkerState(DiffusionKVSequenceState):
-    """Worker-local session history and transport lifetime."""
+class DiffusionKVWorkerState(_SequenceRegistry):
+    """Logical views over the Scheduler's pages, scoped to a single Worker.
 
-    def __init__(self, native_manager: KVCacheManager) -> None:
-        super().__init__(native_manager)
+    Integers in a table remain live until their window, segment or ring
+    retires. During a dispatch the only writable slots are those in its
+    ordered page lists. Standalone execution and warmup use the full layout.
+    """
+
+    def __init__(self, config: KVCacheConfig) -> None:
+        super().__init__()
+        (group,) = config.kv_cache_groups
+        self.block_size = group.block_size
+        self.num_blocks = config.num_blocks
         self.histories: OrderedDict[str, DiffusionKVHistory] = OrderedDict()
         self.active_histories: dict[str, DiffusionKVHistory] = {}
+        self._tables: dict[str, list[int]] = {}
+        self._live: set[int] = set()
+        self._pages: tuple[int, ...] | dict[str, tuple[int, ...]] | None = None
+        self._cursors: dict[str, int] = {}
+
+    @contextmanager
+    def bind_pages(self, pages: tuple[int, ...] | dict[str, tuple[int, ...]]) -> Iterator[None]:
+        if self._pages is not None:
+            raise RuntimeError("Overlapping Scheduler KV dispatches")
+        self._pages = pages
+        self._cursors.clear()
+        try:
+            yield
+        finally:
+            self._pages = None
+            self._cursors.clear()
+
+    def get_num_free_blocks(self) -> int:
+        return self.num_blocks - 1 - len(self._live)
+
+    def register_sequence(self, sequence: DiffusionKVSequence) -> None:
+        super().register_sequence(sequence)
+        self._tables[sequence.request_id] = []
+
+    def allocate(self, owner: DiffusionKVSequence, num_tokens: int) -> bool:
+        if num_tokens <= 0:
+            raise ValueError(f"num_tokens must be positive, got {num_tokens}")
+        table = self.block_ids(owner)[0]
+        count = -(-(owner.num_computed_tokens + num_tokens) // self.block_size) - len(table)
+        if count <= 0:
+            return True
+        key = ""
+        pages: Sequence[int]
+        if isinstance(self._pages, dict):
+            key = owner.request_id
+            if key not in self._pages:
+                raise RuntimeError(f"Missing Scheduler KV reservation for {key!r}")
+            pages = self._pages[key]
+        elif self._pages is None:
+            pages = range(1, self.num_blocks)
+        else:
+            pages = self._pages
+        cursor = self._cursors.get(key, 0)
+        selected = []
+        for offset in range(len(pages)):
+            index = (cursor + offset) % len(pages)
+            page = pages[index]
+            if page in self._live:
+                continue
+            selected.append(page)
+            if len(selected) == count:
+                self._cursors[key] = (index + 1) % len(pages)
+                self._live.update(selected)
+                table.extend(selected)
+                return True
+        if self._pages is not None:
+            raise RuntimeError(f"Scheduler KV reservation exhausted for {owner.request_id!r}, need {count} pages")
+        return False
+
+    def block_ids(self, owner: DiffusionKVSequence) -> BlockTable:
+        self.require_current_sequence(owner)
+        return (self._tables[owner.request_id],)
+
+    def retire_range(self, owner: DiffusionKVSequence, start: int, end: int) -> None:
+        table = self.block_ids(owner)[0]
+        end = min(end, len(table))
+        if end > start:
+            self._live.difference_update(table[start:end])
+            table[start:end] = [0] * (end - start)
+
+    def release(self, owner: DiffusionKVSequence) -> None:
+        self.require_current_sequence(owner)
+        self._live.difference_update(self._tables.pop(owner.request_id))
+        del self.sequences[owner.request_id]
 
     def get_or_create_history(
         self,
@@ -148,7 +237,8 @@ class DiffusionKVWorkerState(DiffusionKVSequenceState):
     def close(self) -> None:
         for owner in tuple(self.histories):
             self.release_history(owner)
-        super().close()
+        for sequence in tuple(self.sequences.values()):
+            self.release(sequence)
 
 
 class DiffusionKVCacheManager(DiffusionKVSequenceState):
@@ -281,19 +371,6 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
         # queue. They are already part of the pool's physical capacity, so do
         # not count them a second time in this empty-pool bound.
         return unique_hit_blocks + suffix_blocks
-
-    @contextmanager
-    def pin_resident_blocks(self, block_ids: frozenset[int]) -> Iterator[None]:
-        """Protect a serialized Worker's live history throughout admission and execution."""
-        pool = self.native_manager.block_pool
-        if any(type(i) is not int or not 0 < i < len(pool.blocks) for i in block_ids):
-            raise ValueError("Invalid resident diffusion KV pages")
-        blocks = [pool.blocks[i] for i in block_ids]
-        pool.touch(blocks)
-        try:
-            yield
-        finally:
-            pool.free_blocks(blocks)
 
     def next_allocation_generation(self) -> int:
         """Order new allocations and executions that reuse an entire resident table."""

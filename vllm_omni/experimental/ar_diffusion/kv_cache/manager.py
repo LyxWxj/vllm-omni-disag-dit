@@ -9,11 +9,10 @@ from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import init_logger
-from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.request import RequestStatus
 
@@ -30,7 +29,9 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVCacheLifecy
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
     ChunkWindowManager,
     ChunkWindowSpec,
+    chunk_eviction_range,
     chunk_slot_mapping,
+    compact_block_table,
     pool_write_chunk,
     resident_block_ids,
     visible_window_blocks,
@@ -122,7 +123,7 @@ class ARDiffusionRequestAdapter:
     drift across vLLM versions.
 
     ``completed_chunks`` and ``absolute_num_computed_tokens`` track the model
-    timeline. vLLM sees compacted storage positions through ``num_computed_tokens``
+    timeline. The Worker sees compacted storage positions through ``num_computed_tokens``
     and ``num_tokens``. A chunk's denoise steps reuse the same slots; only a
     successful commit advances the timeline and compacts evicted metadata.
     """
@@ -158,7 +159,7 @@ class ARDiffusionRequestAdapter:
 
     @property
     def num_computed_tokens(self) -> int:
-        """Committed position in the compact vLLM block table."""
+        """Committed position in the compact Worker block table."""
         return self.absolute_num_computed_tokens - self.compacted_tokens
 
     @property
@@ -194,29 +195,16 @@ def compute_num_blocks(
     return max(0, budget // page_size_bytes)
 
 
-def build_kv_manager(
-    spec: ChunkWindowSpec,
-    layer_names: Sequence[str],
-    num_blocks: int,
-    max_model_len: int,
-    *,
-    enable_caching: bool = False,
-) -> KVCacheManager:
+def build_kv_config(spec: ChunkWindowSpec, layer_names: Sequence[str], num_blocks: int) -> KVCacheConfig:
+    """Describe local tensor geometry for the Scheduler's physical block pool."""
     layer_names = list(layer_names)
     layer_config = ChunkWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
     group = KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer_config))
     tensors = [build_kv_cache_tensor(spec, num_blocks, layer_names)]
-    config = KVCacheConfig(
+    return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=[group],
-    )
-    return KVCacheManager(
-        kv_cache_config=config,
-        max_model_len=max_model_len,
-        scheduler_block_size=spec.block_size,
-        hash_block_size=spec.block_size,
-        enable_caching=enable_caching,
     )
 
 
@@ -326,7 +314,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             )
 
         self.config = config
-        self.noisy_spec = None
+        self.noisy_spec: ARDiffusionNoisyKVSpec | None = None
         self.segmented_spec = segmented
         self._agree_staging_allocation = agree_staging_allocation or bool
         self.kv_branches = kv_branches
@@ -578,8 +566,8 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             )
 
         layer_names = [f"ar_diffusion.layer.{i}" for i in range(num_layers)]
-        self.manager = build_kv_manager(self.spec, layer_names, num_blocks, max_model_len)
-        self.cache_manager = DiffusionKVWorkerState(self.manager)
+        self.kv_cache_config = build_kv_config(self.spec, layer_names, num_blocks)
+        self.cache_manager = DiffusionKVWorkerState(self.kv_cache_config)
         self._adapters = self.cache_manager.sequences
         self.managed_num_blocks = num_blocks
         self.num_blocks = num_blocks
@@ -594,7 +582,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             self.scratch_reserved_bytes,
             effective_capacity,
         )
-        self.null_block_id = self.manager.block_pool.null_block.block_id
+        self.null_block_id = 0
 
         layout = DiffusionKVBlockLayout(
             num_layers=self.num_layers,
@@ -698,8 +686,8 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             dtype=dtype,
         )
         layer_names = [f"noisy_layer_{i}" for i in range(spec.num_layers)]
-        self.manager = build_kv_manager(self.spec, layer_names, layout.num_blocks, self.spec.sliding_window)
-        self.cache_manager = DiffusionKVWorkerState(self.manager)
+        self.kv_cache_config = build_kv_config(self.spec, layer_names, layout.num_blocks)
+        self.cache_manager = DiffusionKVWorkerState(self.kv_cache_config)
         self.num_blocks = layout.num_blocks
         self.noisy = NoisyKVAdapter(self, spec, layer_offset)
         self.diffusion_kv_backend.initialize_block_cache(layout, dtype=dtype, device=self.device)
@@ -793,12 +781,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self.memory_budget_bytes += delta_bytes
 
     def begin_segment(self, request_id: str, num_tokens: int) -> ARDiffusionRequestAdapter:
-        """Allocate one immutable segment using the existing vLLM manager.
-
-        Its adapter's whole sequence is the segment. It never advances a frame
-        window: publication and retention are handled by segmented session
-        state, and releasing the segment uses the normal manager free path.
-        """
+        """Bind an immutable segment until its session publishes or retires it."""
         if self.segmented_spec is None:
             raise RuntimeError("Segment allocations require a segmented KV capability")
         if num_tokens <= 0 or num_tokens > self.segmented_spec.max_pending_tokens:
@@ -1007,7 +990,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             "AR-Diffusion end_request: req=%s chunks=%d free=%d",
             owner.request_id,
             owner.completed_chunks,
-            self.manager.block_pool.get_num_free_blocks(),
+            self.cache_manager.get_num_free_blocks(),
         )
         self.cache_manager.release(owner)
 
@@ -1030,7 +1013,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             adapter.completed_chunks,
             len(table),
             len(resident),
-            self.manager.block_pool.get_num_free_blocks(),
+            self.cache_manager.get_num_free_blocks(),
         )
         return table
 
@@ -1044,15 +1027,9 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         return self.cache_manager.block_ids(adapter)[0]
 
     def block_ids_at(self, adapter: ARDiffusionRequestAdapter, indices: Sequence[int]) -> list[int]:
-        """Block ids at ``indices`` of the request's block table, without copying it.
-
-        The table keeps a null entry for every evicted position, so it grows with
-        the session. :meth:`block_table` reads every entry; this reads only the
-        ones asked for, straight from the manager's own block list.
-        """
-        self._require_current_adapter(adapter)
-        blocks = self.manager.get_blocks(adapter.request_id).blocks[0]
-        return [blocks[index].block_id for index in indices]
+        """Gather only the visible positions without copying the full table."""
+        table = self.block_table(adapter)
+        return [table[index] for index in indices]
 
     def chunk_write_slots(self, adapter: ARDiffusionRequestAdapter) -> torch.Tensor:
         """Slot mapping for the in-flight chunk — the K/V write target."""
@@ -1099,11 +1076,9 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self._require_current_adapter(adapter)
         _log.debug("AR-Diffusion commit: req=%s before=%d", adapter.request_id, adapter.completed_chunks)
         adapter.on_chunk_committed()
-        self.manager.remove_skipped_blocks(
-            adapter.request_id, adapter.num_computed_tokens, num_prompt_tokens=adapter.num_prompt_tokens
-        )
-        window_manager = cast(ChunkWindowManager, self.manager.coordinator.single_type_managers[0])
-        adapter.compacted_tokens += window_manager.compact_block_table(adapter.request_id)
+        start, end = chunk_eviction_range(self.spec, adapter.num_computed_tokens)
+        self.cache_manager.retire_range(adapter, start, end)
+        adapter.compacted_tokens += compact_block_table(self.spec, self.block_table(adapter))
         _log.debug("AR-Diffusion commit: req=%s after=%d", adapter.request_id, adapter.completed_chunks)
 
     # -- pool-backed K/V access --------------------------------------------
