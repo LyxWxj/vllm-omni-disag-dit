@@ -201,10 +201,11 @@ single-owner VAE. Abort cancels any active `AsyncStreamDecodeJob`.
 
 ### KV lifecycle boundary
 
-The [AR-Diffusion backend contract](ar_diffusion_kv_backends.md#scheduler-block-grants) describes the
+The [AR-Diffusion backend contract](ar_diffusion_kv_backends.md#scheduler-reservations) describes the
 shared preparation/publication, request/history lifetime, and compute-member
-boundaries used by the legacy and Noisy paths. Each granted version maps
-to a contiguous range in its layer's shared block storage.
+boundaries used by the legacy and Noisy paths. The Scheduler reserves the ring's
+block IDs. Each version maps to a contiguous range in the Worker backend's
+layer storage.
 
 `KVCacheLifecycle[OwnerT]` separates `finish_request(owner)` from
 `release_history(owner)`. Owners are backend-local: a legacy session/branch

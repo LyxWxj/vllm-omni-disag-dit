@@ -49,7 +49,7 @@ def test_noisy_mode_uses_the_common_ar_cache_owner():
 
     assert cache.noisy is not None
     assert cache.noisy.cache_manager is cache.cache_manager
-    assert cache.noisy.blocks is cache.blocks
+    assert cache.noisy.cache.blocks is cache.diffusion_kv_backend.block_cache
 
 
 @pytest.mark.parametrize("planes", [1, 3])

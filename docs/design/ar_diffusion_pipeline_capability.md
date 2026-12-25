@@ -63,10 +63,10 @@ point unwrapped.
 The Scheduler uses `frames_per_block`, `tokens_per_frame` and the local branch
 count to reserve pages before dispatch. `prefill_frames` accounts for an
 initial write such as ABot's source frame. `multi_block_rollout` lets a
-request turn the window repeatedly within a single grant. Segmented
+request turn the window repeatedly within one reservation. Segmented
 pipelines declare retained and pending bounds. NoisyKV pipelines provide
 `ar_diffusion_kv_schedule()` to describe the Cell schedule before admission.
-See the [Scheduler grant protocol](feature/ar_diffusion_kv_backends.md#scheduler-block-grants).
+See the [Scheduler reservations](feature/ar_diffusion_kv_backends.md#scheduler-reservations).
 
 The implementation may retain multiple sessions per model instance. It selects
 the largest feasible capacity up to the pipeline's `session_capacity`, based on

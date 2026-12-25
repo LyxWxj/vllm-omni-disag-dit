@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Worker-local AR geometry, storage and views over DiffusionKVCacheManager."""
+"""Worker-local AR geometry and views over backend-owned KV pages."""
 
 from __future__ import annotations
 
@@ -17,9 +17,9 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.request import RequestStatus
 
-from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockCache
+from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockBackend, DiffusionKVBlockCache
 from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout, build_kv_cache_tensor
-from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
+from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVWorkerState
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec, ARDiffusionSegmentedKVSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import (
     KV_GATHER_ENV,
@@ -202,19 +202,6 @@ def build_kv_manager(
     *,
     enable_caching: bool = False,
 ) -> KVCacheManager:
-    return build_diffusion_kv_manager(
-        spec, layer_names, num_blocks, max_model_len, enable_caching=enable_caching
-    ).native_manager
-
-
-def build_diffusion_kv_manager(
-    spec: ChunkWindowSpec,
-    layer_names: Sequence[str],
-    num_blocks: int,
-    max_model_len: int,
-    *,
-    enable_caching: bool = False,
-) -> DiffusionKVCacheManager:
     layer_names = list(layer_names)
     layer_config = ChunkWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
     group = KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer_config))
@@ -224,12 +211,12 @@ def build_diffusion_kv_manager(
         kv_cache_tensors=tensors,
         kv_cache_groups=[group],
     )
-    return DiffusionKVCacheManager(
-        config,
+    return KVCacheManager(
+        kv_cache_config=config,
         max_model_len=max_model_len,
         scheduler_block_size=spec.block_size,
         hash_block_size=spec.block_size,
-        enable_prefix_caching=enable_caching,
+        enable_caching=enable_caching,
     )
 
 
@@ -246,7 +233,7 @@ class HistoryStagingState:
 
 
 class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
-    """Own the paged KV pool and KV-branch-local storage for one model.
+    """Manage session views over backend-owned layer storage for one model.
 
     Build once per loaded model (dimensions known); then per request:
     ``begin_request`` → per chunk (``allocate_chunk`` → ``chunk_write_slots`` →
@@ -280,7 +267,10 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         max_batch_size: int = 1,
         gpu_memory_fraction: float = 1.0,
         layer_offset: int = 0,
+        kv_backend: DiffusionKVBlockBackend | None = None,
     ) -> None:
+        self.diffusion_kv_backend = kv_backend if kv_backend is not None else DiffusionKVBlockBackend()
+        self._closed = False
         self.noisy: NoisyKVAdapter | None = None
         if noisy_spec is not None:
             if any(
@@ -588,8 +578,8 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             )
 
         layer_names = [f"ar_diffusion.layer.{i}" for i in range(num_layers)]
-        self.cache_manager = build_diffusion_kv_manager(self.spec, layer_names, num_blocks, max_model_len)
-        self.manager = self.cache_manager.native_manager
+        self.manager = build_kv_manager(self.spec, layer_names, num_blocks, max_model_len)
+        self.cache_manager = DiffusionKVWorkerState(self.manager)
         self._adapters = self.cache_manager.sequences
         self.managed_num_blocks = num_blocks
         self.num_blocks = num_blocks
@@ -613,7 +603,6 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             num_heads=self.num_kv_heads,
             head_dim=self.head_size,
         )
-        self.blocks = DiffusionKVBlockCache(layout)
         # reuse_history_staging: one contiguous (K, V) pair per layer, sized to the padded visible window this
         # cache admits and budgeted above, owned here next to the pools it stages from. Allocated outside any
         # capture and marked static, so compiled regions treat it as a stable input rather than a new tensor.
@@ -621,14 +610,18 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self.history_staging_state = HistoryStagingState()
         self.segmented_staging: list[SegmentedStaging] = []
         error: Exception | None = None
+        if self.diffusion_kv_backend.block_cache is not None:
+            raise RuntimeError("Diffusion KV block cache is already initialized")
         try:
+            self.diffusion_kv_backend.initialize_block_cache(layout, dtype=dtype, device=device)
             self._allocate_storage()
         except Exception as exc:
             if segmented is None:
+                self.diffusion_kv_backend.release_block_cache()
                 raise
             error = exc
         if segmented is not None and not self.agree_segmented_allocation(error is None):
-            self.blocks = DiffusionKVBlockCache(layout)
+            self.diffusion_kv_backend.release_block_cache()
             self.segmented_staging.clear()
             raise RuntimeError("AR-Diffusion segmented KV pool allocation failed on a worker") from error
 
@@ -643,6 +636,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         gpu_memory_fraction: float = 1.0,
         available_bytes: int | None = None,
         layer_offset: int = 0,
+        kv_backend: DiffusionKVBlockBackend | None = None,
     ) -> ARDiffusionKVCache:
         """Build the same cache owner with NoisyKV layout and lifecycle policy."""
         return cls(
@@ -653,6 +647,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             gpu_memory_fraction=gpu_memory_fraction,
             available_bytes=available_bytes,
             layer_offset=layer_offset,
+            kv_backend=kv_backend,
         )
 
     def _init_noisy(
@@ -703,19 +698,30 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             dtype=dtype,
         )
         layer_names = [f"noisy_layer_{i}" for i in range(spec.num_layers)]
-        self.cache_manager = build_diffusion_kv_manager(
-            self.spec, layer_names, layout.num_blocks, self.spec.sliding_window
-        )
-        self.manager = self.cache_manager.native_manager
+        self.manager = build_kv_manager(self.spec, layer_names, layout.num_blocks, self.spec.sliding_window)
+        self.cache_manager = DiffusionKVWorkerState(self.manager)
         self.num_blocks = layout.num_blocks
-        self.blocks = DiffusionKVBlockCache(layout)
-        self.blocks.allocate_storage(dtype=dtype, device=self.device, zero_block_ids=(0,))
         self.noisy = NoisyKVAdapter(self, spec, layer_offset)
+        self.diffusion_kv_backend.initialize_block_cache(layout, dtype=dtype, device=self.device)
+
+    @property
+    def blocks(self) -> DiffusionKVBlockCache:
+        """Borrow the backend's views while this model is loaded."""
+        blocks = self.diffusion_kv_backend.block_cache
+        if self._closed or blocks is None:
+            raise RuntimeError("Diffusion KV storage is not initialized")
+        return blocks
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self.cache_manager.close()
+        self.diffusion_kv_backend.release_block_cache()
+        self._closed = True
 
     def _allocate_storage(self) -> None:
         if not self._allocate_tensors:
             return
-        self.blocks.allocate_storage(dtype=self.dtype, device=self.device, zero_block_ids=(0,))
         if self.history_staging_tokens and self.segmented_spec is None:
             self.history_staging = self._allocate_staging_layers(self.history_staging_tokens)
         if self.segmented_spec is not None:
@@ -1073,10 +1079,10 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         return list(range(base, base + count))
 
     def key_cache(self, layer_idx: int) -> torch.Tensor:
-        return self.blocks.layer_storage(layer_idx).keys
+        return self.diffusion_kv_backend.layer_storage(layer_idx).keys
 
     def value_cache(self, layer_idx: int) -> torch.Tensor:
-        return self.blocks.layer_storage(layer_idx).values
+        return self.diffusion_kv_backend.layer_storage(layer_idx).values
 
     def window_block_ids(self, adapter: ARDiffusionRequestAdapter) -> list[int]:
         """Resident (non-null) managed blocks visible to paged attention."""

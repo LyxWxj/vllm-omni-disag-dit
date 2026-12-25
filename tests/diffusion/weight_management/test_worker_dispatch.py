@@ -266,7 +266,7 @@ def test_ar_reload_releases_old_session_and_pipeline():
             close_ar_diffusion_session=lambda sid, gen=generation: closed.append((gen, sid))
         )
         runner._ar_diffusion_noisy_kv_capability = runner.pipeline
-        runner.kv_cache = SimpleNamespace(cache_manager=manager)
+        runner.kv_cache = SimpleNamespace(cache_manager=manager, close=manager.close)
         runner._session_capacity = 1
         states.append(runner._get_or_create_session("default"))
         runner.close_weight_runtime()

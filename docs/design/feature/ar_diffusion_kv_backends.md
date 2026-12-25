@@ -1,8 +1,8 @@
 # AR-Diffusion KV backends and compute members
 
 The AR runner uses the existing Request and Stepwise entry points. The
-Scheduler grants blocks for one invocation. Noisy PP executes its Cell plan
-inside the Pipeline's Request forward.
+Scheduler reserves blocks through the shared diffusion KV manager. Noisy PP
+executes its Cell plan inside the Pipeline's Request forward.
 
 ## Backend boundary
 
@@ -40,95 +40,63 @@ pages or slots inside those pools; they do not create and destroy the backing
 GPU tensors on every logical operation.
 Backend-specific staging growth and model-private conditioning remain explicit.
 
-## Shared cache manager
+## Cache ownership
 
-`DiffusionKVCacheManager` owns sequence registration, retained-history
-registration, active-invocation ownership, LRU selection and release. Its
-constructor always receives a `KVCacheConfig` and creates the native
-`KVCacheManager`. Its allocation policy binds to that native manager and
-implements owner validation, allocation, block-table lookup, release and layer
-lookup as member functions. The shared manager calls those policy members.
-Each policy stays bound to one native manager for its lifetime.
-MoT and AR sequences share one ID registry. The experimental AR runner reaches
-the manager through its single `kv_cache.cache_manager` owner.
+The Scheduler owns `DiffusionKVCacheManager`. MoT uses the stage manager
+to reserve complete CFG sequences. AR-Diffusion and NoisyKV use a manager
+per physical Worker pool because PP stages can have different geometry and
+DP replicas can execute different requests. All three paths call
+`reserve_request` for new pages.
 
-| Path | Allocation through the manager | History policy and attention view |
-| --- | --- | --- |
-| MoT prompt and CFG rows | `reserve_request` atomically reserves native vLLM sequence blocks | `publish_request` publishes stable prefixes and `DiffusionKVMetadata` describes worker rows |
-| AR frame window and sink | `NativeSequenceKVPolicy` binds the native sequence allocator to the shared manager | `ChunkWindowManager` selects retained frames and compacts storage coordinates |
-| AR immutable segments | `NativeSequenceKVPolicy` binds the native sequence allocator to the shared manager | `ARDiffusionSegmentedKVState` publishes complete segments and selects retained handles |
-| NoisyKV ring | Native sequence policy allocates one fixed block table per session | Noisy policy maps cells to sink, ring, and Plane coordinates |
+The Worker's `DiffusionKVModelRunnerBackend` owns the layer and Plane
+tensors in `diffusion_kv_backend.block_cache`. `ARDiffusionKVCache.blocks`
+borrows those views. `NoisyKVAdapter` uses the same views for local writes,
+sink copies and transport. Scratch pages and private superpage boundaries
+follow the managed pages in the allocation. Staging and cross-attention
+buffers have their own lifetimes.
 
-All paths allocate from the native vLLM block pool. NoisyKV gives each
-session one table containing the recent chunk ring and an optional clean sink.
-The table is shared by every local layer and Plane. Plane storage is physically
-separate, while logical block IDs and lifetime are shared. Attention expands a
-chunk block into the smaller pages required by its kernel. NoisyKV overwrites a
-ring entry only when the schedule has moved beyond that entry and transport has
-retired.
+`DiffusionKVWorkerState` tracks session histories, active calls and local
+sequence tables. Its native vLLM tables handle refcounts, eviction and
+compaction. `get_or_create_history` maintains the session LRU. Runner unload
+drains active histories before releasing backend storage. A failed transport
+wait leaves the history and tensors available for a cleanup retry.
 
-`get_or_create_history` registers and orders retained owners. The AR runner's
-`_sessions` view and Noisy state use the manager's existing registries.
-`finish_request(owner)` preserves policy-selected history, and
-`release_history(owner)` releases the owner's storage. A failed transport wait
-keeps its history entry and slots available for a cleanup retry. Closing the
-manager retires registered histories, sequences and slots.
-Runner unload closes the shared manager before dropping KV pool references.
-A transport-wait failure retains those references so cleanup can be retried.
+## Scheduler reservations
 
-Explicit AR paged preparation reserves the complete `seq_len` span and stores
-its block table in the forward context. Model-facing CFG calls can prepare
-both branches before dispatch, so they bind pages when a rank materializes
-its attention view. NoisyKV preparation allocates each Cell write through
-the shared manager and passes its block IDs to attention. These operations
-consume the enclosing `DiffusionKVBlockGrant`. The CausVid pipeline reads the
-fixed chunk-token capacity through `SupportsNoisyPPKV.max_chunk_tokens`.
+The engine selects the same reservation path for an explicit AR runner and
+the AR engine default. A serialized execution can contain many model forwards
+or Cell ticks.
 
-`ARDiffusionKVCache` is the Worker-side owner for both AR paged and NoisyKV
-layouts. It owns one `DiffusionKVCacheManager` and one `DiffusionKVBlockCache`
-allocation. The NoisyKV mode composes a `NoisyKVAdapter` policy/transport
-adapter over those shared primitives. AR mode supplies model geometry, memory
-sizing, scratch and staging buffers, cross-attention storage and paged views.
-Noisy mode supplies Plane geometry and Cell-to-ring mapping. Model-facing
-`prepare` and `publish` operations and typed task coordinates stay with their
-execution states. The common lifecycle protocols live in
-`diffusion/diffusion_kv/lifecycle.py`, with the experimental import path retained
-for existing consumers.
+1. `get_kv_execution_requests` sends a request header without media tensors.
+   Each rank reports its cache geometry, live pages and per-request demand.
+2. `BaseScheduler.reserve_execution_kv` pins that snapshot and reserves the
+   additional pages through `DiffusionKVCacheManager.reserve_request`.
+   `DiffusionSchedulerOutput.kv_metadata_by_rank` carries `DiffusionKVMetadata`
+   keyed by request ID, including for cached steps. All ranks must fit before
+   dispatch.
+3. The Worker checks the request ID and allocation generation, then binds
+   its rank's pages around the forward. A NoisyKV continuation must match
+   the retained table in order. Local tables can reuse a page once its
+   reference count reaches zero. If only some ranks raise during execution,
+   the ranks serving that request discard its partial history before returning.
+4. On return or failure, the Scheduler releases the execution reservations
+   and pins together. The next execution takes a fresh snapshot before
+   allocating. This includes changes due to reset, close, cancellation,
+   eviction, undo or a pending transport wait between calls.
 
-## Scheduler block grants
+For AR, a normal call reserves the current span per local CFG branch and
+accounts for prefill on admission. Multi-block rollouts include the visible
+sink and window. Segmented rollouts include both retained and pending pages.
+Reset and LRU replacement can reuse the retiring session's pages after the
+Worker releases them. The Worker preserves history across typed admission
+rejections.
 
-The engine installs the AR runner's `KVGrantScheduler` on the Scheduler for
-both explicit runner selection and the AR engine default. Each rank has a
-Scheduler-side `DiffusionKVCacheManager` for ownership and a Worker-side
-manager for the corresponding device pool and local attention tables.
-One execution can contain many denoising forwards or Cell ticks.
-
-1. A demand RPC sends request IDs, step mode, schedule arguments and tick
-   metadata. Each rank reports its pool configuration, resident IDs and the
-   model's write geometry or Cell schedules. This also accounts for session
-   close, reset and undo since the previous execution.
-2. The Scheduler reserves capacity on all ranks before dispatch. A failed
-   reservation restores every rank's prior ownership. The executor carries
-   one `DiffusionKVBlockGrant` per rank in `DiffusionSchedulerOutput` or
-   alongside the single-request RPC.
-3. Each Worker checks rank, request IDs and generation. Window and segment
-   writers consume ordered page IDs. A page may be reused within the
-   invocation only after its reference count reaches zero. NoisyKV writers
-   and transfer receivers bind the exact layer-local block for each Cell.
-   Missing or exhausted grants fail the execution.
-4. A completion RPC collects generation, execution status and resident IDs.
-   The Scheduler releases unused capacity after validating all reports.
-   A lost reply is retried before the next reservation. A partial rank
-   failure closes the affected sessions across ranks.
-
-For a single AR block the Scheduler rounds the committed token span up to
-pages per local branch, including any initial prefill. Longer rollouts
-reserve the visible sink and recent window plus one in-flight span.
-Segmented models use the declared retained and pending bounds. These are
-peak reservations. Existing pages of the selected session or its LRU victim
-count toward that peak. Scratch and cross-attention buffers stay Worker-local.
-
-For NoisyKV the Scheduler computes each request table size and reserves block IDs before dispatch. Concurrent batch members receive disjoint tables. The Worker maps Cells to ring blocks and Planes, publishes writes, completes transfers, and keeps persistent tables for continuation. The two control RPCs exchange grants and completion metadata. KV tensors stay in rank-local Plane storage or travel through the existing pipeline transport.
+For NoisyKV, the ring and optional clean sink use one table across all
+layers and Planes. Concurrent sessions have separate tables. When ephemeral
+requests outnumber the in-flight limit, they share a reservation sized for
+the largest concurrently admissible rings. Local refcounts keep live rings
+disjoint. Attention expands a chunk block into kernel pages and the Cell plan
+determines when a ring entry may be overwritten.
 
 ## History lifecycle
 
@@ -206,12 +174,10 @@ equivalence and failure isolation, and StagePool affinity.
 Manager regressions also cover MoT prefix publication through the common
 lifecycle, AR runner allocation routing, partial CFG-branch initialization
 rollback, window and segment history release, shared block-table and Plane reuse,
-and retryable NoisyKV release through the shared manager.
+and retryable NoisyKV release through the Worker history registry.
 CPU tests do not validate distributed NCCL ordering, real model quality,
 throughput or long-running stability.
 
-[`test_scheduler_grants.py`](gh-file:tests/diffusion/ar_diffusion/test_scheduler_grants.py)
-exercises a separate CPU process, engine and executor routing, segmented
-reuse, NoisyKV batch continuation, stale grants and lost completion replies.
-Same-session service queuing and distributed validation of the grant protocol
-remain separate work.
+[`test_scheduler_reservation.py`](gh-file:tests/diffusion/ar_diffusion/test_scheduler_reservation.py)
+checks metadata-driven Worker page tables and verifies AR and NoisyKV tensors
+are owned by `diffusion_kv_backend`.

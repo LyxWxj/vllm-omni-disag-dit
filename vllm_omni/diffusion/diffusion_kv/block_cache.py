@@ -10,6 +10,7 @@ from collections.abc import Sequence
 import torch
 
 from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout
+from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
 from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage, allocate_layer_storage
 
 
@@ -56,3 +57,49 @@ class DiffusionKVBlockCache:
 
     def slot_views(self, layer_idx: int, plane: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
         return self._flat[plane][layer_idx]
+
+
+class DiffusionKVBlockBackend:
+    """Own the model's layer/plane storage, including during standalone execution."""
+
+    def __init__(self) -> None:
+        self.block_cache: DiffusionKVBlockCache | None = None
+
+    def initialize_block_cache(
+        self, layout: DiffusionKVBlockLayout, *, dtype: torch.dtype, device: torch.device | None
+    ) -> None:
+        if self.block_cache is not None:
+            raise RuntimeError("Diffusion KV block cache is already initialized")
+        cache = DiffusionKVBlockCache(layout)
+        if device is not None:
+            cache.allocate_storage(dtype=dtype, device=device, zero_block_ids=(0,))
+        self.block_cache = cache
+        self._last_generation = 0
+
+    def layer_storage(self, layer: int | str, plane: int = 0) -> DiffusionKVBlockStorage:
+        if self.block_cache is None or not isinstance(layer, int):
+            raise ValueError("Streaming KV requires a local layer index and initialized storage")
+        return self.block_cache.layer_storage(layer, plane)
+
+    def install_block_tables(
+        self, metadata: dict[str, DiffusionKVMetadata], *, num_blocks: int, block_size: int
+    ) -> dict[str, tuple[int, ...]]:
+        """Validate a complete dispatch before advancing its replay watermark."""
+        tables = {}
+        for rid, item in metadata.items():
+            if rid != item.request_id or len(item.sequences) != 1 or len(item.sequences[0].block_ids) != 1:
+                raise ValueError("Invalid Scheduler KV metadata")
+            if item.allocation_generation <= self._last_generation:
+                raise ValueError("Stale Scheduler KV allocation generation")
+            seq = item.sequences[0]
+            ids = tuple(seq.block_ids[0])
+            if any(type(i) is not int or not 0 < i < num_blocks for i in ids) or len(set(ids)) != len(ids):
+                raise ValueError("Invalid Scheduler KV page IDs")
+            if seq.seq_len != len(ids) * block_size:
+                raise ValueError("Invalid Scheduler KV table length")
+            tables[rid] = ids
+        self._last_generation = max(item.allocation_generation for item in metadata.values())
+        return tables
+
+    def release_block_cache(self) -> None:
+        self.block_cache = None

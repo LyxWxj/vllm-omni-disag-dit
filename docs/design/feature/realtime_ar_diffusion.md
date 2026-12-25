@@ -159,21 +159,17 @@ worker session.
 
 ## KV ownership and capacity
 
-The storage boundary `KVCacheLifecycle[OwnerT]` separates finishing a compute
-request from releasing retained history. `DiffusionKVCacheManager` owns the AR
-runner's session registry, sequence allocations and LRU selection. The runner
-calls its `finish_request(session_id)` at a successful request or emitted-chunk
-boundary, and `release_history(session_id)` on close, reset or eviction. Model
-hooks run through the runner's release callback.
+The Scheduler owns `DiffusionKVCacheManager` and reserves the physical page
+IDs for each execution. The Worker's `diffusion_kv_backend` holds the KV
+tensors. `ARDiffusionKVCache` provides views over these tensors and uses
+`DiffusionKVWorkerState` to track session history, sequence tables and LRU
+order. The runner calls `finish_request(session_id)` at a successful request
+or emitted-chunk boundary and `release_history(session_id)` on close, reset
+or eviction. Model hooks run through the runner's release callback.
 
-`ARDiffusionKVState` implements the per-session AR policy. Its branch adapters
-and immutable segments allocate and release native vLLM blocks through the
-manager owned by `ARDiffusionKVCache`. The same cache owner allocates NoisyKV's
-Plane-major block tensors and composes `NoisyKVAdapter` for Cell-to-ring mapping
-and transport. NoisyKV registers its invocation owners through the same
-manager. Transport waits complete before a policy returns slots. Failed
-waits preserve the owner's registration and storage for cleanup retry. The
-[shared manager contract](ar_diffusion_kv_backends.md#shared-cache-manager)
+`NoisyKVAdapter` maps Cells to rings and Planes and handles transport.
+A failed transport wait preserves the owner's registration and storage for
+cleanup retry. The [cache ownership contract](ar_diffusion_kv_backends.md#cache-ownership)
 describes the common interfaces and backend-specific responsibilities.
 
 `ARDiffusionKVCacheSpec` is the pipeline-owned immutable geometry contract. It

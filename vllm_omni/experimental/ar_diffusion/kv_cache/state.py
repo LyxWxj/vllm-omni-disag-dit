@@ -173,8 +173,8 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         seq_len: int,
         commit_current: bool,
     ) -> list[ARDiffusionPagedLayerContext]:
-        # CFG prepares both branches before rank dispatch. Bind pages from
-        # the wave grant only when this rank actually runs the branch.
+        # CFG prepares both branches before rank dispatch. Bind Scheduler-
+        # reserved pages only when this rank actually runs the branch.
         return self.prepare((PagedKVTask(kv_branch, seq_len, commit_current, defer_allocation=True),))[0]
 
     def _prepare_paged_context(

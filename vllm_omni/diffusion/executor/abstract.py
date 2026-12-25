@@ -27,11 +27,12 @@ class DiffusionExecutor(ABC):
 
     @staticmethod
     def _request_kv_args(output: DiffusionSchedulerOutput, new_req: NewRequestData | None = None) -> tuple:
-        """DP envelopes carry their own request metadata and share the wave grants."""
-        grants = getattr(output, "kv_block_grants", ())
+        """Return request-local Scheduler metadata for the Worker call."""
+        batch = getattr(output, "kv_metadata", None)
+        by_rank = batch.by_rank if batch is not None else ()
         metadata = new_req.diffusion_kv_metadata if new_req is not None else None
-        if grants:
-            return (metadata, grants)
+        if by_rank:
+            return (metadata, by_rank)
         return () if metadata is None else (metadata,)
 
     uses_multiproc: bool = False

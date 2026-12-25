@@ -10,7 +10,7 @@ native cache builders and Worker installation path.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -57,3 +57,20 @@ class DiffusionKVMetadata:
     allocation_generation: int
     sequences: tuple[DiffusionKVSequenceMetadata, ...]
     contexts: tuple[DiffusionKVContextMetadata, ...] = ()
+
+
+@dataclass(frozen=True)
+class DiffusionKVBatchMetadata:
+    """One dispatch. Shared rows travel with their request in DP envelopes."""
+
+    shared: dict[str, DiffusionKVMetadata] = field(default_factory=dict)
+    by_rank: tuple[dict[str, DiffusionKVMetadata], ...] = ()
+
+    def for_rank(self, rank: int) -> dict[str, DiffusionKVMetadata]:
+        if self.by_rank:
+            if self.shared:
+                raise ValueError("Ambiguous shared and rank-local KV metadata")
+            if not 0 <= rank < len(self.by_rank):
+                raise ValueError(f"Missing KV metadata for rank {rank}")
+            return self.by_rank[rank]
+        return self.shared

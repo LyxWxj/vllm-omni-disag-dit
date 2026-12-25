@@ -14,7 +14,8 @@ import torch
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
-from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
+from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVWorkerState
+from vllm_omni.diffusion.diffusion_kv.model_runner_backend import DiffusionKVModelRunnerBackend
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
@@ -194,6 +195,9 @@ def make_runner(
         step_execution=step_execution,
     )
     runner.device = torch.device("cpu")
+    runner.diffusion_kv_backend = DiffusionKVModelRunnerBackend(
+        vllm_config=SimpleNamespace(), od_config=runner.od_config, device=runner.device
+    )
     runner.pipeline = pipeline
     runner.ar_diffusion_kv_config = ARDiffusionKVConfig(
         enable=True,
@@ -962,11 +966,11 @@ def test_worker_release_held_request_closes_segmented_kv_without_another_wave():
     assert cache.manager.block_pool.get_num_free_blocks() == free
 
 
-def test_runner_routes_session_and_sequence_lifecycle_through_shared_manager(monkeypatch):
+def test_runner_routes_session_and_sequence_lifecycle_through_worker_state(monkeypatch):
     pipeline = CapablePipeline(dreamzero_like_spec())
     runner = make_runner(pipeline)
     manager = runner.kv_cache.cache_manager
-    assert isinstance(manager, DiffusionKVCacheManager)
+    assert isinstance(manager, DiffusionKVWorkerState)
     assert runner.kv_cache.cache_manager is manager
     assert runner._sessions is manager.histories
     assert runner.kv_cache._adapters is manager.sequences

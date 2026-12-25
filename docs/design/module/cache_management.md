@@ -42,16 +42,13 @@ Diffusion supplies worker attention specs to the native KV planner and uses
 its default grouping. Its model-config adapter declares that it does not use
 a registered model's custom `SupportsKVCacheGrouping` hook.
 
-`DiffusionKVCacheManager` accepts `KVCacheConfig`, creates the native
-`KVCacheManager` and binds its allocation policy to that manager. The policy
-implements allocation primitives as member functions. MoT request
-reservation and AR window/segment paths use native sequence allocation.
-NoisyKV's slot policy uses layer-local fixed slots over the shared
-`DiffusionKVBlockStorage` representation. Retained owners, active invocations
-and LRU selection are registered with the shared manager. Backend policies
-select visible frames, committed segments or step-specific versions and
-complete transport waits before storage is recycled. See the
-[shared AR cache manager contract](../feature/ar_diffusion_kv_backends.md#shared-cache-manager).
+The Scheduler owns `DiffusionKVCacheManager` and calls `reserve_request`
+for MoT sequences, AR windows and segments, and NoisyKV rings. The Worker
+holds the tensors in `diffusion_kv_backend`. Its `DiffusionKVWorkerState`
+tracks retained AR and NoisyKV histories, active invocations and LRU order.
+Backend policies select visible frames, committed segments or step-specific
+versions and complete transport waits before reusing storage. See the
+[AR cache ownership contract](../feature/ar_diffusion_kv_backends.md#cache-ownership).
 
 ## Candidate invariants
 

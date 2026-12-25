@@ -20,7 +20,7 @@ import sys
 import threading
 import traceback
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
@@ -56,7 +56,7 @@ from vllm_omni.diffusion.diffusion_kv.kv_connector import (
     init_worker_kv_connector,
     shutdown_kv_connector,
 )
-from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
+from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVBatchMetadata, DiffusionKVMetadata
 from vllm_omni.diffusion.distributed.errors import DistributedExecutionError
 from vllm_omni.diffusion.distributed.parallel_state import (
     BorrowedWorld,
@@ -128,10 +128,9 @@ if TYPE_CHECKING:
     from vllm.config.logging import LogLevel
     from vllm.distributed.weight_transfer.base import WeightTransferEngine
 
-    from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVBlockGrant
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
     from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerWorkerRegistry
-    from vllm_omni.experimental.ar_diffusion.kv_cache.grants import KVExecutionRequest, KVExecutionResult
+    from vllm_omni.experimental.ar_diffusion.kv_cache.reservation import KVExecutionRequest
 
 logger = init_logger(__name__)
 
@@ -149,13 +148,12 @@ _REQUEST_CHUNK_EXECUTE_METHODS = frozenset({"execute_model", "execute_model_batc
 
 
 @runtime_checkable
-class _KVGrantRunner(Protocol):
+class _KVReservationRunner(Protocol):
     def kv_execution_request(self, output: DiffusionSchedulerOutput) -> KVExecutionRequest: ...
-    def kv_execution_result(self, rank: int, generation: int) -> KVExecutionResult: ...
-    def bind_kv_grant(
-        self, grant: DiffusionKVBlockGrant, rank: int, request_ids: tuple[str, ...]
+    def bind_diffusion_kv_metadata(
+        self, metadata: dict[str, DiffusionKVMetadata], requests: Sequence[OmniDiffusionRequest]
     ) -> AbstractContextManager[None]: ...
-    def close_session(self, session_id: str) -> None: ...
+    def discard_execution_kv(self, request_ids: Sequence[str], requests: Sequence[OmniDiffusionRequest]) -> None: ...
 
 
 @dataclass
@@ -970,10 +968,10 @@ class DiffusionWorker:
             raise RuntimeError("Model runner must be initialized before Helios VAE warmup")
         self.model_runner.run_helios_vae_warmup()
 
-    def _kv_grant_runner(self) -> _KVGrantRunner:
+    def _kv_reservation_runner(self) -> _KVReservationRunner:
         runner = self.model_runner
-        if not isinstance(runner, _KVGrantRunner):
-            raise RuntimeError("Model runner does not support Scheduler KV grants")
+        if not isinstance(runner, _KVReservationRunner):
+            raise RuntimeError("Model runner does not support Scheduler KV reservations")
         return runner
 
     def get_kv_execution_requests(self, output: DiffusionSchedulerOutput) -> list[KVExecutionRequest]:
@@ -983,46 +981,55 @@ class DiffusionWorker:
                 from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
 
                 output.scheduled_new_reqs = [new_reqs[get_data_parallel_rank() % len(new_reqs)]]
-            return self._kv_grant_runner().kv_execution_request(output)
+            return self._kv_reservation_runner().kv_execution_request(output)
 
-        requests = _run_and_gather_rank_values("AR KV demand", demand)
-        self._requires_kv_grant = True
+        requests = _run_and_gather_rank_values("AR KV reservation demand", demand)
+        self._requires_execution_kv = True
         return requests
 
-    def get_kv_execution_results(self, generation: int, owners: tuple[tuple[str, ...], ...]) -> list[KVExecutionResult]:
-        reports = _run_and_gather_rank_values(
-            "AR KV completion", lambda: self._kv_grant_runner().kv_execution_result(self.rank, generation)
-        )
-        if len({report.successful for report in reports}) == 1:
-            return reports
-
-        def discard_partial():
-            runner = self._kv_grant_runner()
-            for owner in owners[self.rank]:
-                runner.close_session(owner)
-            return runner.kv_execution_result(self.rank, generation)
-
-        # A partial rank commit cannot become the history for a later forward.
-        return _run_and_gather_rank_values("AR KV rollback", discard_partial)
-
+    @contextmanager
     def _bind_scheduled_kv(
         self,
-        request: OmniDiffusionRequest | list[NewRequestData] | DiffusionSchedulerOutput,
-        grants: tuple[DiffusionKVBlockGrant, ...] = (),
-    ) -> AbstractContextManager:
+        request: OmniDiffusionRequest | DiffusionSchedulerOutput,
+        by_rank: tuple[dict[str, DiffusionKVMetadata], ...] = (),
+    ) -> Iterator[None]:
         if isinstance(request, DiffusionSchedulerOutput):
-            grants = request.kv_block_grants
-        if not grants:
-            if getattr(self, "_requires_kv_grant", False):
-                raise RuntimeError("Missing Scheduler KV grant for this execution")
-            return nullcontext()
-        if isinstance(request, DiffusionSchedulerOutput):
-            request_ids = tuple(request.scheduled_request_ids)
-        elif isinstance(request, list):
-            request_ids = tuple(item.request_id for item in request)
+            batch = request.kv_metadata
+            by_rank = batch.by_rank
         else:
-            request_ids = (request.request_id,)
-        return self._kv_grant_runner().bind_kv_grant(grants[self.rank], self.rank, request_ids)
+            batch = DiffusionKVBatchMetadata(by_rank=by_rank)
+        if not by_rank:
+            if getattr(self, "_requires_execution_kv", False):
+                raise RuntimeError("Missing Scheduler KV metadata")
+            yield
+            return
+        if isinstance(request, DiffusionSchedulerOutput):
+            requests = [item.req for item in request.scheduled_new_reqs]
+            ids = request.scheduled_request_ids
+        else:
+            requests = [request]
+            ids = [request.request_id]
+        metadata = batch.for_rank(self.rank)
+        runner = self._kv_reservation_runner()
+        succeeded = False
+        try:
+            if metadata.keys() != set(ids):
+                raise ValueError("Mismatched Scheduler KV request identity")
+            with runner.bind_diffusion_kv_metadata(metadata, requests):
+                yield
+            succeeded = True
+        finally:
+            if len(by_rank) > 1:
+                # The executor may only read rank zero's reply. A partial commit
+                # must be discarded by its peers, independently for each DP request.
+                statuses = _all_gather_rank_values(succeeded)
+                if any(
+                    ok != succeeded and peer.keys() == metadata.keys()
+                    for ok, peer in zip(statuses, by_rank, strict=True)
+                ):
+                    runner.discard_execution_kv(ids, requests)
+                    if succeeded:
+                        raise RuntimeError("Diffusion KV execution failed on another Worker rank")
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         """Return native rank-local specs for every diffusion Worker."""
@@ -1516,7 +1523,7 @@ class DiffusionWorker:
         od_config: OmniDiffusionConfig,
         kv_prefetch_job: KVPrefetchJob | None = None,
         diffusion_kv_metadata: DiffusionKVMetadata | None = None,
-        kv_block_grants: tuple[DiffusionKVBlockGrant, ...] = (),
+        kv_metadata_by_rank: tuple[dict[str, DiffusionKVMetadata], ...] = (),
     ) -> DiffusionOutput | dict[str, int | DiffusionOutput]:
         """Execute a forward pass by delegating to the model runner.
 
@@ -1547,24 +1554,25 @@ class DiffusionWorker:
         else:
             request = req
 
-        if self.lora_manager is not None:
-            try:
-                self.lora_manager.set_request_adapters(
-                    request.sampling_params.lora_request, request.sampling_params.lora_scale
-                )
-            except Exception as exc:
-                if request.sampling_params.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
-        profiler = self._get_profiler()
-        ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
-        with ctx, self._flashinfer_autotune_context([request]), self._bind_scheduled_kv(req, kv_block_grants):
-            kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
-            if diffusion_kv_metadata is not None:
-                kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
-            output = self.model_runner.execute_model(request, **kwargs)
-        if profiler:
-            profiler.step()
+        with self._bind_scheduled_kv(request, kv_metadata_by_rank):
+            if self.lora_manager is not None:
+                try:
+                    self.lora_manager.set_request_adapters(
+                        request.sampling_params.lora_request, request.sampling_params.lora_scale
+                    )
+                except Exception as exc:
+                    if request.sampling_params.lora_request is not None:
+                        raise
+                    logger.warning("LoRA activation skipped: %s", exc)
+            profiler = self._get_profiler()
+            ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
+            with ctx, self._flashinfer_autotune_context([request]):
+                kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
+                if diffusion_kv_metadata is not None:
+                    kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
+                output = self.model_runner.execute_model(request, **kwargs)
+            if profiler:
+                profiler.step()
 
         # Each primary rank returns its own output tagged with its DP rank
         # so the executor can match results to requests by dp_rank.
@@ -1581,46 +1589,48 @@ class DiffusionWorker:
     ) -> BatchRunnerOutput:
         """Batch forward: LoRA activate once, delegate to model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
-        # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
-        if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
-            sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
-            try:
-                self.lora_manager.set_request_adapters(sp.lora_request, sp.lora_scale)
-            except Exception as exc:
-                if sp.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
-        profiler = self._get_profiler()
-        ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
-        batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
-        with ctx, self._flashinfer_autotune_context(batch_requests), self._bind_scheduled_kv(scheduler_output):
-            output = self.model_runner.execute_model_batch(scheduler_output, od_config)
-        if profiler:
-            profiler.step()
+        with self._bind_scheduled_kv(scheduler_output):
+            # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
+            if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
+                sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
+                try:
+                    self.lora_manager.set_request_adapters(sp.lora_request, sp.lora_scale)
+                except Exception as exc:
+                    if sp.lora_request is not None:
+                        raise
+                    logger.warning("LoRA activation skipped: %s", exc)
+            profiler = self._get_profiler()
+            ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
+            batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
+            with ctx, self._flashinfer_autotune_context(batch_requests):
+                output = self.model_runner.execute_model_batch(scheduler_output, od_config)
+            if profiler:
+                profiler.step()
         return output
 
     @_leases_vae_tile_submission
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
         """Execute one diffusion step by delegating to the model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
-        self._activate_step_lora(scheduler_output)
-        profiler = self._get_profiler()
-        ctx = profiler.annotate_context_manager("diffusion_step") if profiler else nullcontext()
-        try:
-            new_reqs = scheduler_output.scheduled_new_reqs
-            tune_ctx = self._flashinfer_autotune_context(
-                [new_req.req for new_req in new_reqs],
-                request_ids=list(scheduler_output.scheduled_request_ids),
-                new_request_ids=[new_req.req.request_id for new_req in new_reqs],
-            )
-            with ctx, tune_ctx, self._bind_scheduled_kv(scheduler_output):
-                output = self.model_runner.execute_stepwise(scheduler_output)
-        except Exception:
-            # The engine terminates every scheduled request when execution raises.
-            for request_id in scheduler_output.scheduled_request_ids:
-                self._step_lora_state.pop(request_id, None)
-            self._finish_flashinfer_tuning(list(scheduler_output.scheduled_request_ids), completed=False)
-            raise
+        with self._bind_scheduled_kv(scheduler_output):
+            self._activate_step_lora(scheduler_output)
+            profiler = self._get_profiler()
+            ctx = profiler.annotate_context_manager("diffusion_step") if profiler else nullcontext()
+            try:
+                new_reqs = scheduler_output.scheduled_new_reqs
+                tune_ctx = self._flashinfer_autotune_context(
+                    [new_req.req for new_req in new_reqs],
+                    request_ids=list(scheduler_output.scheduled_request_ids),
+                    new_request_ids=[new_req.req.request_id for new_req in new_reqs],
+                )
+                with ctx, tune_ctx:
+                    output = self.model_runner.execute_stepwise(scheduler_output)
+            except Exception:
+                # The engine terminates every scheduled request when execution raises.
+                for request_id in scheduler_output.scheduled_request_ids:
+                    self._step_lora_state.pop(request_id, None)
+                self._finish_flashinfer_tuning(list(scheduler_output.scheduled_request_ids), completed=False)
+                raise
         # The runner owns model state; retire the worker's metadata before idle.
         finished_ids = []
         for request_id in scheduler_output.scheduled_request_ids:
@@ -3024,7 +3034,7 @@ class WorkerWrapperBase:
         od_config: OmniDiffusionConfig,
         kv_prefetch_job: KVPrefetchJob | None = None,
         diffusion_kv_metadata: DiffusionKVMetadata | None = None,
-        kv_block_grants: tuple[DiffusionKVBlockGrant, ...] = (),
+        kv_metadata_by_rank: tuple[dict[str, DiffusionKVMetadata], ...] = (),
     ) -> DiffusionOutput | dict[str, int | DiffusionOutput]:
         """
         Execute a forward pass.
@@ -3040,8 +3050,8 @@ class WorkerWrapperBase:
         kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
         if diffusion_kv_metadata is not None:
             kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
-        if kv_block_grants:
-            kwargs["kv_block_grants"] = kv_block_grants
+        if kv_metadata_by_rank:
+            kwargs["kv_metadata_by_rank"] = kv_metadata_by_rank
         return self.worker.execute_model(req, od_config, **kwargs)
 
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:

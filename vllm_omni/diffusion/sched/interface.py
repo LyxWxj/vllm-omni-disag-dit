@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
-from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
+from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVBatchMetadata, DiffusionKVMetadata
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 
 if TYPE_CHECKING:
@@ -16,7 +16,6 @@ if TYPE_CHECKING:
 
     from vllm_omni.diffusion.attention.schedule import AttentionSchedule, AttentionSigmaSchedule
     from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVRequest
-    from vllm_omni.diffusion.diffusion_kv.reservation import DiffusionKVBlockGrant
     from vllm_omni.diffusion.interaction.types import InteractionBoundaryContext
 
 
@@ -313,7 +312,21 @@ class DiffusionSchedulerOutput:
     # A single host-selected boundary decision is delivered to every Worker.
     step_resumes: dict[str, Literal["interaction", "timeout"]] = field(default_factory=dict)
     interaction_boundaries: dict[str, InteractionBoundaryContext] = field(default_factory=dict)
-    kv_block_grants: tuple[DiffusionKVBlockGrant, ...] = ()
+    # Streaming tables are rank-local and can change on a cached step.
+    kv_metadata_by_rank: tuple[dict[str, DiffusionKVMetadata], ...] = ()
+
+    @property
+    def kv_metadata(self) -> DiffusionKVBatchMetadata:
+        # Derive shared rows from the current envelopes. Prefetch and DP may
+        # filter those envelopes after schedule() and before dispatch.
+        return DiffusionKVBatchMetadata(
+            shared={
+                r.request_id: r.diffusion_kv_metadata
+                for r in self.scheduled_new_reqs
+                if r.diffusion_kv_metadata is not None
+            },
+            by_rank=self.kv_metadata_by_rank,
+        )
 
     @property
     def has_sync_kv_loads(self) -> bool:

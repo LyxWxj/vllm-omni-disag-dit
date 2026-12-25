@@ -6,7 +6,8 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import fields
 from typing import TYPE_CHECKING
 
@@ -59,7 +60,7 @@ from vllm_omni.lora.utils import build_lora_batch_key
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 
-    from vllm_omni.experimental.ar_diffusion.kv_cache.grants import KVGrantScheduler
+    from vllm_omni.experimental.ar_diffusion.kv_cache.reservation import KVExecutionRequest
 
 logger = init_logger(__name__)
 
@@ -98,7 +99,7 @@ class BaseScheduler(ABC):
         self.max_num_running_reqs: int = 1
         self._prefetch_enabled: bool = False
         self._diffusion_kv_manager: DiffusionKVCacheManager | None = None
-        self.kv_grants: KVGrantScheduler | None = None
+        self._execution_kv_managers: list[DiffusionKVCacheManager] = []
         self._kv_connector: KVConnectorBase_V1 | None = None
         self._kv_transfer_request_ids: set[str] = set()
         self._kv_finished_request_ids: set[str] = set()
@@ -384,6 +385,35 @@ class BaseScheduler(ABC):
         self._kv_finished_request_ids.clear()
         return scheduler_output
 
+    @contextmanager
+    def reserve_execution_kv(
+        self, output: DiffusionSchedulerOutput, requests: Sequence[KVExecutionRequest]
+    ) -> Iterator[None]:
+        """Reserve atomically across physical Worker pools, including cached steps."""
+        output.kv_metadata_by_rank = ()
+        if not requests or (self.od_config is not None and len(requests) != (self.od_config.num_gpus or 1)):
+            raise ValueError("Missing rank-local KV execution request")
+        managers = self._execution_kv_managers
+        with ExitStack() as stack:
+            by_rank = []
+            for rank, request in enumerate(requests):
+                config = request.config
+                if len(config.kv_cache_groups) != 1:
+                    raise ValueError("Streaming diffusion KV requires one block group per Worker")
+                if rank == len(managers) or managers[rank].native_manager.kv_cache_config != config:
+                    size = config.kv_cache_groups[0].block_size
+                    manager = DiffusionKVCacheManager(
+                        config, max_model_len=config.num_blocks * size, scheduler_block_size=size, hash_block_size=size
+                    )
+                    if rank < len(managers):
+                        managers[rank].close()
+                        managers[rank] = manager
+                    else:
+                        managers.append(manager)
+                by_rank.append(request.reserve(managers[rank], stack))
+            output.kv_metadata_by_rank = tuple(by_rank)
+            yield
+
     def _try_native_prefetch(self) -> None:
         if not self._running or not self._waiting or self._native_prefetch_request_id is not None:
             return
@@ -640,9 +670,9 @@ class BaseScheduler(ABC):
 
         shutdown_kv_connector(scheduler_connector=self._kv_connector)
         self._kv_connector = None
-        if self.kv_grants is not None:
-            self.kv_grants.close()
-            self.kv_grants = None
+        for manager in self._execution_kv_managers:
+            manager.close()
+        self._execution_kv_managers.clear()
         if self._diffusion_kv_manager is not None:
             self._diffusion_kv_manager.close()
             self._diffusion_kv_manager = None

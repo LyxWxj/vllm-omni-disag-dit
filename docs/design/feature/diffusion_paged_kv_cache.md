@@ -95,6 +95,11 @@ flowchart LR
     X --> W
 ```
 
+The Scheduler output exposes `kv_metadata.for_rank(rank)` for shared MoT
+allocations and rank-local streaming tables, including cached steps. The
+backend validates table installations and exposes `layer_storage(layer, plane)`
+as a zero-copy view of either native or separate K/V tensors.
+
 ### Ownership boundary
 
 | Component | Owns | Does not own |
@@ -111,10 +116,10 @@ policy member functions bound to its native `KVCacheManager`. Its MoT
 instance runs in the Scheduler, groups and atomically allocates the internal
 sequences for one request, then publishes `DiffusionKVMetadata` over the
 Worker-owned physical pool. AR-Diffusion uses the same manager to reserve
-rank-local native blocks in the Scheduler. Worker-local instances
-bind the granted IDs to window, segment and NoisyKV attention views. The
-[AR KV backend contract](ar_diffusion_kv_backends.md#scheduler-block-grants)
-describes the request and completion messages.
+rank-local native blocks in the Scheduler. Worker-local execution state binds
+the reserved IDs to window, segment and NoisyKV attention views. The
+[AR KV backend contract](ar_diffusion_kv_backends.md#scheduler-reservations)
+describes the reservation metadata.
 
 ### Request lifecycle
 

@@ -540,11 +540,23 @@ class DiffusionEngine:
             getattr(self.od_config, "diffusion_model_runner_cls", None) or self.default_diffusion_model_runner_cls
         )
         if isinstance(runner_path, str) and runner_path:
-            grant_scheduler = getattr(resolve_obj_by_qualname(runner_path), "kv_grant_scheduler_cls", None)
-            if grant_scheduler is not None:
-                grants = grant_scheduler(self.od_config.num_gpus or 1)
-                self.scheduler.kv_grants = grants
-                self.execute_fn = partial(grants.execute, self.executor, self.execute_fn)
+            runner_cls = resolve_obj_by_qualname(runner_path)
+            if isinstance(runner_cls, type) and getattr(runner_cls, "uses_scheduler_kv_reservation", False):
+                self.execute_fn = partial(self._execute_with_kv_reservation, self.execute_fn)
+
+    def _execute_with_kv_reservation(
+        self, execute: Callable[[DiffusionSchedulerOutput], BaseRunnerOutput], output: DiffusionSchedulerOutput
+    ) -> BaseRunnerOutput:
+        from vllm_omni.experimental.ar_diffusion.kv_cache.reservation import KVExecutionRequest
+
+        requests = self.executor.collective_rpc(
+            "get_kv_execution_requests",
+            args=(KVExecutionRequest.probe(output),),
+            unique_reply_rank=0,
+            exec_all_ranks=True,
+        )
+        with self.scheduler.reserve_execution_kv(output, requests):
+            return execute(output)
 
     def _log_execution_mode(self, od_config: OmniDiffusionConfig) -> None:
         if self.execution_mode == DiffusionExecutionMode.REQUEST_BATCH:

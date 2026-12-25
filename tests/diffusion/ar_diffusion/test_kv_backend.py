@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from tests.diffusion.ar_diffusion.test_noisy_kv import _cache, _history_plan
-from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
+from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVWorkerState
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import (
     CellSchedule,
     Ordering,
@@ -138,7 +138,7 @@ def test_real_backends_prepare_publish_finish_retained_release(kind):
 
 
 @pytest.mark.parametrize("kind", ["paged", "cell", "segmented"])
-def test_shared_manager_owns_real_backend_history_and_release(kind):
+def test_worker_state_owns_real_backend_history_and_release(kind):
     if kind == "cell":
         cache = _cache()
         state = NoisyKVState(cache)
@@ -171,7 +171,7 @@ def test_shared_manager_owns_real_backend_history_and_release(kind):
         _forward(state, (PagedKVTask("positive", 4, True),))
         manager.finish_request("session")
         assert cache.window_block_ids(state.adapter("positive"))
-    assert isinstance(manager, DiffusionKVCacheManager)
+    assert isinstance(manager, DiffusionKVWorkerState)
     assert manager.histories["session"] is state
     manager.release_history("session")
     manager.release_history("session")
@@ -184,7 +184,7 @@ def test_shared_manager_owns_real_backend_history_and_release(kind):
 
 
 @pytest.mark.parametrize("close", [False, True])
-def test_shared_manager_wait_failure_preserves_tables_until_retry(close):
+def test_worker_state_wait_failure_preserves_tables_until_retry(close):
     cache = _cache(max_batch_size=2)
     manager = cache.cache_manager
     state = NoisyKVState(cache)

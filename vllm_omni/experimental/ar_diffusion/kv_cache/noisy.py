@@ -219,7 +219,7 @@ class NoisyKVAdapter:
 
     def __init__(self, owner: ARDiffusionKVCache, spec: ARDiffusionNoisyKVSpec, layer_offset: int) -> None:
         self.cache_manager = owner.cache_manager
-        self.blocks = owner.blocks
+        self.cache = owner
         self.spec = spec
         self.layer_offset = layer_offset
         self.transport = NoisyKVTransport(self)
@@ -235,7 +235,9 @@ class NoisyKVAdapter:
 
     def chunk_views(self, req: str, cell: Cell) -> tuple[torch.Tensor, torch.Tensor]:
         policy = self.policy(req)
-        layer = self.blocks.layer_storage(self.local_layer(cell), policy.plane(cell, self.spec.num_planes))
+        layer = self.cache.diffusion_kv_backend.layer_storage(
+            self.local_layer(cell), policy.plane(cell, self.spec.num_planes)
+        )
         block = policy.block_id(cell)
         return layer.keys[block, : policy.chunk_tokens], layer.values[block, : policy.chunk_tokens]
 
@@ -246,7 +248,7 @@ class NoisyKVAdapter:
         block = self.policy(req).block_id(cell)
         keys, values = self.chunk_views(req, cell)
         for plane in range(1, self.spec.num_planes):
-            layer = self.blocks.layer_storage(self.local_layer(cell), plane)
+            layer = self.cache.diffusion_kv_backend.layer_storage(self.local_layer(cell), plane)
             layer.keys[block, : len(keys)].copy_(keys)
             layer.values[block, : len(values)].copy_(values)
 
