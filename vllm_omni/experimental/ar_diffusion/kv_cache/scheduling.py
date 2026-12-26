@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 class NoisyKVSchedule(StreamingKVPolicy):
     """Serializable model policy shared by Scheduler admission and Worker binding."""
 
-    schedule: Callable[[OmniDiffusionRequest, KVRequestBinding], CellSchedule]
+    cell_schedule: Callable[[OmniDiffusionRequest, KVRequestBinding], CellSchedule]
     binding: Callable[[OmniDiffusionRequest], KVRequestBinding] = kv_request_binding
 
     def requirements(
@@ -35,7 +35,7 @@ class NoisyKVSchedule(StreamingKVPolicy):
         targets = []
         for item in output.scheduled_new_reqs:
             binding = self.binding(item.req)
-            schedule = self.schedule(item.req, binding)
+            schedule = self.cell_schedule(item.req, binding)
             table = history.get(binding.owner, ())
             count = len(table) if table and not binding.reset else NoisyKVPolicy.required_blocks(schedule)
             targets.append(

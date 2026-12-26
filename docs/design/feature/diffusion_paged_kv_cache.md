@@ -112,12 +112,13 @@ as a zero-copy view of either native or separate K/V tensors.
 | Paged attention adapter | Layout translation, slot metadata, and backend dispatch | Capacity management or request admission |
 | Platform backend | Native page geometry, metadata construction, and kernel selection | Model-specific token semantics |
 
-`DiffusionKVCacheManager` accepts `KVCacheConfig` and routes allocation through
-policy member functions bound to its native `KVCacheManager`. Its MoT
-instance runs in the Scheduler, groups and atomically allocates the internal
-sequences for one request, then publishes `DiffusionKVMetadata` over the
-Worker-owned physical pool. AR-Diffusion uses the same manager to reserve
-one set of block IDs across PP stages. Worker-local execution state binds
+`DiffusionKVCacheManager` accepts `KVCacheConfig` and passes its native
+`KVCacheManager` to the block operations defined on `DiffusionKVPolicy`.
+MoT admission reserves the request's CFG rows atomically before connector
+registration or prefetch. `MoTKVPolicy.schedule()` attaches those rows to
+each new request. `MoTKVPolicy.update()` publishes the stable prefix on
+successful completion. AR-Diffusion and NoisyKV use the same manager to
+reserve block IDs across PP stages at dispatch. Worker-local execution state binds
 the reserved IDs to window, segment and NoisyKV attention views. The
 [AR KV backend contract](ar_diffusion_kv_backends.md#scheduler-reservations)
 describes the reservation metadata.

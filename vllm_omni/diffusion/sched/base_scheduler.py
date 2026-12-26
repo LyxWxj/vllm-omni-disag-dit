@@ -34,7 +34,6 @@ from vllm_omni.diffusion.diffusion_kv.kv_connector import (
     validate_kv_transfer_boundaries,
 )
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
-from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
 from vllm_omni.diffusion.diffusion_kv.streaming import StreamingKVConfig
 from vllm_omni.diffusion.mixfusion.request import relax_step_batch_key
 from vllm_omni.diffusion.registry import supports_mixfusion
@@ -251,64 +250,62 @@ class BaseScheduler(ABC):
             if not self._can_schedule_waiting(state):
                 break
 
-            diffusion_kv_metadata: DiffusionKVMetadata | None = None
-            if self.kv_cache_manager is not None and state.diffusion_kv_requests:
-                already_reserved = self.kv_cache_manager.has_request(request_id)
-                if already_reserved:
-                    diffusion_kv_metadata = self.kv_cache_manager.get_metadata(request_id)
-                else:
-                    matched_tokens: list[int] = []
-                    if self._kv_connector is not None:
-                        for request in state.diffusion_kv_requests:
-                            num_tokens, _ = self._kv_connector.get_num_new_matched_tokens(request, 0)
-                            if num_tokens is None:
-                                break
-                            matched_tokens.append(num_tokens)
-                        if len(matched_tokens) != len(state.diffusion_kv_requests):
-                            deferred.append(self._waiting.popleft())
-                            continue
+            if (
+                self.kv_cache_manager is not None
+                and state.diffusion_kv_requests
+                and not self.kv_cache_manager.has_request(request_id)
+            ):
+                matched_tokens: list[int] = []
+                if self._kv_connector is not None:
+                    for request in state.diffusion_kv_requests:
+                        num_tokens, _ = self._kv_connector.get_num_new_matched_tokens(request, 0)
+                        if num_tokens is None:
+                            break
+                        matched_tokens.append(num_tokens)
+                    if len(matched_tokens) != len(state.diffusion_kv_requests):
+                        deferred.append(self._waiting.popleft())
+                        continue
+                try:
+                    allocation = self.kv_cache_manager.reserve_request(
+                        request_id,
+                        state.diffusion_kv_requests,
+                    )
+                except Exception as exc:
+                    # Reservation rolls back on failure and has not yet
+                    # handed any destination pages to the connector.
+                    self._finish_requests(
+                        {request_id: DiffusionRequestStatus.FINISHED_ERROR},
+                        {request_id: str(exc)},
+                    )
+                    continue
+                if allocation is None:
+                    break
+                # Check the lookup result before registering destination
+                # pages with the connector: deferred pages can be freed.
+                if not self._can_schedule_waiting(state):
+                    self.kv_cache_manager.free_request(request_id)
+                    break
+                self._kv_request_generations[request_id] = allocation.allocation_generation
+                if self._kv_connector is not None:
                     try:
-                        allocation = self.kv_cache_manager.reserve_request(
-                            request_id,
+                        transfer_ids = commit_kv_load(
+                            self._kv_connector,
+                            self.kv_cache_manager.native_manager,
                             state.diffusion_kv_requests,
+                            matched_tokens,
                         )
-                    except Exception as exc:
-                        # Reservation rolls back on failure and has not yet
-                        # handed any destination pages to the connector.
+                    except KVTransferRegistrationError as exc:
                         self._finish_requests(
-                            {request_id: DiffusionRequestStatus.FINISHED_ERROR},
-                            {request_id: str(exc)},
+                            {request_id: DiffusionRequestStatus.FINISHED_ERROR}, {request_id: str(exc)}
                         )
                         continue
-                    if allocation is None:
-                        break
-                    # Check the lookup result before registering destination
-                    # pages with the connector: deferred pages can be freed.
-                    if not self._can_schedule_waiting(state):
-                        self.kv_cache_manager.free_request(request_id)
-                        break
-                    diffusion_kv_metadata = allocation
-                    self._kv_request_generations[request_id] = allocation.allocation_generation
-                    if self._kv_connector is not None:
-                        try:
-                            transfer_ids = commit_kv_load(
-                                self._kv_connector,
-                                self.kv_cache_manager.native_manager,
-                                state.diffusion_kv_requests,
-                                matched_tokens,
-                            )
-                        except KVTransferRegistrationError as exc:
-                            self._finish_requests(
-                                {request_id: DiffusionRequestStatus.FINISHED_ERROR}, {request_id: str(exc)}
-                            )
-                            continue
-                        # Other exceptions have no proven rollback. Keep pages
-                        # allocated until the Engine shuts down the Workers.
-                        self._kv_transfer_request_ids.update(transfer_ids)
-                        if transfer_ids:
-                            self._kv_loading_request_ids.add(request_id)
-                        for sequence, request in zip(allocation.sequences, state.diffusion_kv_requests, strict=True):
-                            sequence.num_computed_tokens = request.num_computed_tokens
+                    # Other exceptions have no proven rollback. Keep pages
+                    # allocated until the Engine shuts down the Workers.
+                    self._kv_transfer_request_ids.update(transfer_ids)
+                    if transfer_ids:
+                        self._kv_loading_request_ids.add(request_id)
+                    for sequence, request in zip(allocation.sequences, state.diffusion_kv_requests, strict=True):
+                        sequence.num_computed_tokens = request.num_computed_tokens
 
             self._waiting.popleft()
             if request_id == self._native_prefetch_request_id:
@@ -320,12 +317,7 @@ class BaseScheduler(ABC):
             self._running.append(request_id)
             if was_new_request:
                 state.req.scheduler_queue_wait_ms = max((time.perf_counter() - state.queued_at) * 1000.0, 0.0)
-                scheduled_new_reqs.append(
-                    NewRequestData.from_state(
-                        state,
-                        diffusion_kv_metadata=diffusion_kv_metadata,
-                    )
-                )
+                scheduled_new_reqs.append(NewRequestData.from_state(state))
             else:
                 scheduled_cached_request_ids.append(request_id)
 
@@ -358,6 +350,24 @@ class BaseScheduler(ABC):
             kv_prefetch_job=kv_prefetch_job,
             kv_finished_request_ids=set(self._kv_finished_request_ids),
         )
+        if self.kv_cache_manager is not None:
+            try:
+                self.kv_cache_manager.schedule(scheduler_output)
+            except (ValueError, TypeError) as exc:
+                # Fail this admission without terminating the engine or touching history.
+                ids = scheduler_output.scheduled_request_ids
+                self._finish_requests(
+                    {rid: DiffusionRequestStatus.FINISHED_ERROR for rid in ids}, {rid: str(exc) for rid in ids}
+                )
+                scheduler_output = DiffusionSchedulerOutput(
+                    self._step_id,
+                    [],
+                    CachedRequestData.make_empty(),
+                    set(self._finished_req_ids),
+                    len(self._running),
+                    len(self._waiting),
+                )
+
         if self._kv_connector is not None and (
             self._kv_transfer_request_ids or self._kv_finished_request_ids or self._kv_draining_requests
         ):
@@ -386,24 +396,6 @@ class BaseScheduler(ABC):
         # diffusion Scheduler is a consumer (a delayed free raises), so receives
         # are its only in-flight transfers; without a connector none exist.
         scheduler_output.has_pending_kv_transfers = self._has_pending_kv_transfers()
-
-        if self.kv_cache_manager is not None:
-            try:
-                self.kv_cache_manager.schedule(scheduler_output)
-            except (ValueError, TypeError) as exc:
-                # Fail this admission without terminating the engine or touching history.
-                ids = scheduler_output.scheduled_request_ids
-                self._finish_requests(
-                    {rid: DiffusionRequestStatus.FINISHED_ERROR for rid in ids}, {rid: str(exc) for rid in ids}
-                )
-                scheduler_output = DiffusionSchedulerOutput(
-                    self._step_id,
-                    [],
-                    CachedRequestData.make_empty(),
-                    set(self._finished_req_ids),
-                    len(self._running),
-                    len(self._waiting),
-                )
 
         # update after schedule
         self._step_id += 1
@@ -738,15 +730,20 @@ class BaseScheduler(ABC):
                 delay_free, _ = self._kv_connector.request_finished(request, block_ids)
                 if delay_free:
                     raise RuntimeError("Diffusion consumer cannot release pages while KV transfer is active")
-        if self.kv_cache_manager is not None:
-            self.kv_cache_manager.free_request(request_id)
+        if self.kv_cache_manager is not None and state.diffusion_kv_requests:
+            self.kv_cache_manager.release_history(request_id)
 
     def _finalize_update_from_output(
         self,
         sched_output: DiffusionSchedulerOutput,
+        output: BaseRunnerOutput,
         statuses: dict[str, DiffusionRequestStatus],
         errors: dict[str, str | None] | None = None,
     ) -> set[str]:
+        if self.kv_cache_manager is not None:
+            completed = (rid for rid, status in statuses.items() if status == DiffusionRequestStatus.FINISHED_COMPLETED)
+            self.kv_cache_manager.update(sched_output, output, completed)
+
         # A scheduled request may be aborted after schedule() but before
         # update_from_output() processes the runner output. It is already
         # marked finished at that point, but we still need to surface its id
@@ -755,11 +752,6 @@ class BaseScheduler(ABC):
         # output. Older finished ids retained only for Worker cleanup have
         # already been popped by the Engine and are deliberately ignored, even
         # if a new, non-terminal request has since reused the same ID.
-        if self.kv_cache_manager is not None:
-            for request_id, status in statuses.items():
-                if status == DiffusionRequestStatus.FINISHED_COMPLETED:
-                    self.kv_cache_manager.publish_request(request_id)
-
         finished_req_ids = {
             request_id
             for request_id in sched_output.finished_req_ids

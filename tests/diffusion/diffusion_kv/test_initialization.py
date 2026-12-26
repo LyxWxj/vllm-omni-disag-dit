@@ -12,8 +12,10 @@ import vllm_omni.diffusion.diffusion_kv.initialization as initialization
 import vllm_omni.diffusion.vllm_config as diffusion_vllm_config
 from vllm_omni.diffusion.attention.layer import DiffusionFullAttentionSpec
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
+from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVPolicy, MoTKVPolicy
 from vllm_omni.diffusion.diffusion_kv.streaming import StreamingKVConfig
 from vllm_omni.diffusion.sched.request_scheduler import RequestScheduler
+from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import ARKVSchedule
 from vllm_omni.quantization import build_quant_config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -187,8 +189,11 @@ def test_native_control_plane_config_initializes_scheduler() -> None:
     )
 
     scheduler = RequestScheduler()
-    streaming = StreamingKVConfig(scheduler_kv_cache_config, policy=Mock())
+    policy = ARKVSchedule(regular_blocks=1, first_blocks=1, rollout=False, step_execution=False)
+    streaming = StreamingKVConfig(scheduler_kv_cache_config, policy)
     scheduler.initialize_streaming_kv([streaming])
+    assert isinstance(scheduler.kv_cache_manager.policy, DiffusionKVPolicy)
+    assert scheduler.kv_cache_manager.policy is policy
     scheduler.initialize(
         od_config,
         kv_cache_config=scheduler_kv_cache_config,
@@ -198,6 +203,7 @@ def test_native_control_plane_config_initializes_scheduler() -> None:
     )
 
     assert scheduler.kv_cache_manager is not None
+    assert isinstance(scheduler.kv_cache_manager.policy, MoTKVPolicy)
     assert not scheduler.kv_cache_manager.is_streaming
     with pytest.raises(ValueError, match="cannot own the same stage"):
         scheduler.initialize_streaming_kv([streaming])

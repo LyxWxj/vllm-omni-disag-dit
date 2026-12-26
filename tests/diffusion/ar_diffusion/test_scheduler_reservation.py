@@ -25,6 +25,7 @@ from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecu
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVAdmissionError, DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVCommit
 from vllm_omni.diffusion.diffusion_kv.model_runner_backend import DiffusionKVModelRunnerBackend
+from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVPolicy
 from vllm_omni.diffusion.diffusion_kv.streaming import StreamingKVConfig
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_executor import (
     ARDiffusionCellContext,
@@ -223,6 +224,8 @@ def test_noisy_serial_admission_reuses_only_retired_blocks():
     scheduler.initialize_streaming_kv([replace(spec, config=replace(cache.kv_cache_config, num_blocks=2))])
     state = NoisyKVState(cache)
     allocation = scheduler.kv_cache_manager
+    assert isinstance(allocation.policy, DiffusionKVPolicy)
+    assert allocation.policy is spec.policy
     allocation.schedule(output)
     metadata = output.kv_metadata.for_rank(0)
     with runner.bind_diffusion_kv_metadata(metadata, [item.req for item in output.scheduled_new_reqs]):
@@ -418,7 +421,7 @@ def test_physis_scheduler_reserves_the_worker_same_step_ring(model, default_chun
     req.sampling_params = OmniDiffusionSamplingParams(num_frames=None, extra_args=extra)
     manager.schedule(output)
     plan = pipeline._plan_for(req)[0]
-    assert spec.policy.schedule(req, spec.policy.binding(req)) == plan.schedule
+    assert spec.policy.cell_schedule(req, spec.policy.binding(req)) == plan.schedule
     assert plan.schedule.ordering is Ordering.SAME_STEP
     assert len(_pages(output, "turn")) == 19 + int(plan.schedule.chunks > 1)
     metadata = output.kv_metadata.for_rank(0)
@@ -853,7 +856,7 @@ def test_uneven_pp_stages_share_one_pool_and_preserve_local_history(mocker):
     scheduler.initialize_streaming_kv([spec, replace(spec, config=smaller), spec])
     manager = scheduler.kv_cache_manager
     assert manager.native_manager.block_pool.num_gpu_blocks == capacity
-    reserve = mocker.spy(manager._allocation_policy, "reserve_blocks")
+    reserve = mocker.spy(type(manager.policy), "reserve_blocks")
     for turn in range(3):
         output = _wave()
         manager.schedule(output)

@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -14,12 +15,14 @@ from vllm_omni.diffusion.diffusion_kv.metadata import (
     DiffusionKVMetadata,
     DiffusionKVSequenceMetadata,
 )
-from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVAdmissionError
+from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVAdmissionError, DiffusionKVPolicy
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
+    from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
     from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
+    from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
 
 @dataclass(frozen=True)
@@ -34,13 +37,58 @@ class DiffusionKVRequirement:
 
 
 @dataclass(frozen=True, kw_only=True)
-class StreamingKVPolicy(ABC):
+class StreamingKVPolicy(DiffusionKVPolicy):
+    is_streaming = True
     session_capacity: int | None = None
 
     @abstractmethod
     def requirements(
         self, output: DiffusionSchedulerOutput, history: OrderedDict[str, tuple[int, ...]]
     ) -> list[DiffusionKVRequirement]: ...
+
+    def schedule(self, manager: DiffusionKVCacheManager, output: DiffusionSchedulerOutput) -> None:
+        targets = [
+            spec.requirements(output, history)
+            for spec, history in zip(manager._streaming_specs, manager._histories, strict=True)
+        ]
+        output.kv_metadata_by_rank = manager._reserve(targets)
+
+    def update(
+        self,
+        manager: DiffusionKVCacheManager,
+        output: DiffusionSchedulerOutput,
+        results: BaseRunnerOutput,
+        completed: Iterable[str],
+    ) -> None:
+        if not output.kv_metadata_by_rank:
+            return
+        if len(manager._pending) != len(output.kv_metadata_by_rank):
+            raise RuntimeError("Mismatched streaming KV dispatch")
+        updates: list[list[DiffusionKVCommit]] = []
+        for rank, (grants, tables) in enumerate(zip(manager._pending, output.kv_metadata_by_rank, strict=True)):
+            if tables.keys() != grants.keys():
+                raise RuntimeError("Mismatched streaming KV dispatch")
+            updates.append([])
+            for rid, metadata in tables.items():
+                entry = results.get_request_output(rid)
+                commits = getattr(results, "kv_commits", ()) or (entry.kv_commits if entry is not None else ())
+                if not commits and entry is not None and entry.result is not None:
+                    commits = entry.result.kv_commits
+                if len(commits) != len(manager._pending) or rid not in commits[rank]:
+                    raise RuntimeError(f"Missing streaming KV commit for {rid!r}")
+                commit = commits[rank][rid]
+                if metadata.request_id != rid or metadata.allocation_generation != commit.allocation_generation:
+                    raise RuntimeError("Invalid streaming KV commit")
+                grants[rid].validate(commit)
+                updates[rank].append(commit)
+        manager._commit(updates)
+
+    def release_history(self, manager: DiffusionKVCacheManager, owner: str) -> None:
+        for history in manager._histories:
+            history.pop(owner, None)
+        # A confirmed close/reset can also retire an unconfirmed undo RPC.
+        if not manager._pending or any(owner in grants and grants[owner].target.undo for grants in manager._pending):
+            manager._retire()
 
 
 @dataclass(frozen=True)

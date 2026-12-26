@@ -879,10 +879,10 @@ async def test_native_kv_reservation_error_wakes_stream_without_killing_busy_loo
     engine.scheduler.kv_cache_manager = SimpleNamespace(
         is_streaming=False,
         schedule=lambda output: None,
-        update=lambda output, result: None,
+        update=lambda output, result, completed: None,
         has_request=lambda request_id: False,
         reserve_request=fail_reservation,
-        free_request=lambda request_id: None,
+        release_history=lambda request_id: None,
     )
     request = _make_request("kv-error")
     request.diffusion_kv_requests = (object(),)

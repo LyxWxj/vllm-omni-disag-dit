@@ -474,7 +474,7 @@ class CausVidWanPipeline(nn.Module):
 
     def _plan_for(self, req: OmniDiffusionRequest, binding: KVRequestBinding | None = None):
         policy = self.ar_diffusion_kv_planner()
-        schedule = policy.schedule(req, binding or policy.binding(req))
+        schedule = policy.cell_schedule(req, binding or policy.binding(req))
         extra = dict(req.sampling_params.extra_args or {}) if req.sampling_params is not None else {}
         extra.setdefault("shift", self._default_shift)
         extra["num_denoise_steps"] = schedule.num_denoise_steps
