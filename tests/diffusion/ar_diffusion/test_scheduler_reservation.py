@@ -602,6 +602,39 @@ def test_ar_and_noisy_tensors_are_owned_by_diffusion_kv_backend():
     noisy_cache.close()
 
 
+@pytest.mark.parametrize("budgets", [(15, 21), (21, 15), (15, 15), (21, 21)])
+def test_session_eviction_uses_the_shared_rank_limit(budgets):
+    from tests.diffusion.ar_diffusion.test_capability_runner import CapablePipeline, commit_one_block, lingbot_like_spec
+
+    runners = [
+        make_runner(CapablePipeline(lingbot_like_spec()), available_bytes=pages * 65536, gpu_memory_fraction=1.0)
+        for pages in budgets
+    ]
+    assert [r.kv_cache.session_capacity for r in runners] == [1 if pages == 15 else 2 for pages in budgets]
+    scheduler = RequestScheduler()
+    scheduler.initialize_streaming_kv([runner.streaming_kv_config(None) for runner in runners])
+    manager = scheduler.kv_cache_manager
+    for tick, owner in enumerate(("A", "A", "B", "B")):
+        rid = str(tick)
+        output = _new_output(rid, session_id=owner)
+        manager.schedule(output)
+        commits = []
+        for rank, runner in enumerate(runners):
+            metadata = output.kv_metadata.for_rank(rank)
+            with runner.bind_diffusion_kv_metadata(metadata, [output.scheduled_new_reqs[0].req]):
+                commit_one_block(runner, owner, "main")
+            commits.append(runner.kv_commits(metadata))
+        manager.update(output, RunnerOutput(rid, kv_commits=tuple(commits)))
+        assert commits[0] == commits[1]
+        _assert_released(scheduler)
+
+    expected = ["A", "B"] if min(budgets) == 21 else ["B"]
+    for rank, runner in enumerate(runners):
+        assert list(manager._histories[rank]) == list(runner._sessions) == expected
+        assert runner.pipeline.closes == ([] if "A" in expected else ["A"])
+    scheduler.close()
+
+
 def test_bounded_session_history_survives_interleaving_eviction_and_reset():
     from tests.diffusion.ar_diffusion.test_capability_runner import (
         CapablePipeline,

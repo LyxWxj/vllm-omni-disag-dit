@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from itertools import count, islice
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, cast
 
@@ -120,7 +121,7 @@ class DiffusionKVWorkerState(_SequenceRegistry[_WorkerSequence]):
             raise ValueError("Diffusion KV history capacity must be positive")
         history = self.histories.get(owner)
         if history is None:
-            while capacity is not None and len(self.histories) >= capacity:
+            if self.retiring_owner is not None or (capacity is not None and len(self.histories) >= capacity):
                 oldest = self.retiring_owner if self.pages is not None else next(iter(self.histories))
                 if oldest is None or oldest not in self.histories:
                     raise RuntimeError("Missing Scheduler KV eviction target")
@@ -234,6 +235,12 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
         if any(spec.block_size != size or spec.max_batch_size <= 0 for spec in specs):
             raise ValueError("Streaming KV requires a common block size and positive batch sizes")
         manager = cls(config, max_model_len=config.num_blocks * size, scheduler_block_size=size, hash_block_size=size)
+        capacities = [s.policy.session_capacity for s in specs if s.policy.session_capacity is not None]
+        if capacities:
+            capacity = min(capacities)
+            if len(capacities) != len(specs) or capacity <= 0:
+                raise ValueError("Inconsistent streaming KV session limits")
+            specs = [replace(s, policy=replace(s.policy, session_capacity=capacity)) for s in specs]
         manager._streaming_specs = tuple(specs)
         # Commits replace a history snapshot. Matching ranks share one table.
         manager._histories = [OrderedDict()] * len(specs)

@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from vllm_omni.diffusion.diffusion_kv.streaming import DiffusionKVRequirement
+from vllm_omni.diffusion.diffusion_kv.streaming import DiffusionKVRequirement, StreamingKVPolicy
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionRequestRejectedError
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVPolicy
 from vllm_omni.experimental.ar_diffusion.request_binding import KVRequestBinding, kv_request_binding
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class NoisyKVSchedule:
+class NoisyKVSchedule(StreamingKVPolicy):
     """Serializable model policy shared by Scheduler admission and Worker binding."""
 
     schedule: Callable[[OmniDiffusionRequest, KVRequestBinding], CellSchedule]
@@ -64,12 +64,11 @@ def request_session(
 
 
 @dataclass(frozen=True)
-class ARKVSchedule:
+class ARKVSchedule(StreamingKVPolicy):
     """Model geometry only. Segment admission uses the declared pending upper bound."""
 
     regular_blocks: int
     first_blocks: int
-    session_capacity: int
     rollout: bool
     step_execution: bool
 
@@ -90,7 +89,7 @@ class ARKVSchedule:
                     return [DiffusionKVRequirement(rid, rid, 0)]
                 reset = tick.reset if tick is not None else bool(extra.get("reset"))
         victim = None
-        if owner not in history and len(history) >= self.session_capacity:
+        if self.session_capacity is not None and owner not in history and len(history) >= self.session_capacity:
             victim = next(iter(history))
         count = self.first_blocks if first else self.regular_blocks
         return [
