@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from typing import TypeVar, cast
+from itertools import count, islice
+from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, cast
 
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -15,176 +16,94 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
 
 from vllm_omni.diffusion.diffusion_kv.metadata import (
+    DiffusionKVCommit,
     DiffusionKVMetadata,
     DiffusionKVSequenceMetadata,
 )
 from vllm_omni.diffusion.diffusion_kv.policy import (
-    BlockTable,
+    DiffusionKVAdmissionError,
     DiffusionKVHistory,
-    DiffusionKVSequence,
     NativeSequenceKVPolicy,
 )
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVRequest
+from vllm_omni.diffusion.diffusion_kv.streaming import DiffusionKVRequirement, StreamingKVConfig, StreamingKVGrant
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
+    from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
 HistoryT = TypeVar("HistoryT", bound=DiffusionKVHistory)
 
 
-class DiffusionKVAdmissionError(ValueError):
-    """A request-specific KV admission failure safe to return to the caller."""
+class _WorkerSequence(Protocol):
+    @property
+    def request_id(self) -> str: ...
+
+    @property
+    def block_ids(self) -> Sequence[int]: ...
 
 
-class _SequenceRegistry:
+SequenceT = TypeVar("SequenceT", bound=DiffusionKVRequest | _WorkerSequence)
+
+
+class _SequenceRegistry(Generic[SequenceT]):
     """Reject duplicate activation and stale handles on either side of a dispatch."""
 
     def __init__(self) -> None:
-        self.sequences: dict[str, DiffusionKVSequence] = {}
+        self.sequences: dict[str, SequenceT] = {}
 
-    def register_sequence(self, sequence: DiffusionKVSequence) -> None:
+    def register_sequence(self, sequence: SequenceT) -> None:
         if sequence.request_id in self.sequences:
             raise ValueError(f"Diffusion KV request ID {sequence.request_id!r} is already active")
         self.sequences[sequence.request_id] = sequence
 
-    def require_current_sequence(self, sequence: DiffusionKVSequence) -> None:
+    def require_current_sequence(self, sequence: SequenceT) -> None:
         """Validate an adapter against the manager's active sequence registry."""
         if self.sequences.get(sequence.request_id) is not sequence:
             raise RuntimeError(f"Diffusion KV request {sequence.request_id!r} has no matching active adapter")
 
 
-class DiffusionKVSequenceState(_SequenceRegistry):
-    """Scheduler-owned native sequence tables."""
-
-    def __init__(self, native_manager: KVCacheManager, allocation_policy: NativeSequenceKVPolicy | None = None) -> None:
-        self.native_manager = native_manager
-        self._allocation_policy = allocation_policy or NativeSequenceKVPolicy()
-        super().__init__()
-
-    def allocate(
-        self,
-        owner: DiffusionKVSequence,
-        num_tokens: int,
-        *,
-        prefix: tuple[KVCacheBlocks, int] | None = None,
-    ) -> bool:
-        """Reserve a writable span. False signals temporary pool pressure."""
-        if num_tokens <= 0:
-            raise ValueError(f"num_tokens must be positive, got {num_tokens}")
-        self.require_current_sequence(owner)
-        return self._allocation_policy.allocate(self.native_manager, owner, num_tokens, prefix=prefix)
-
-    def block_ids(self, owner: DiffusionKVSequence) -> BlockTable:
-        """Return the owner's physical block IDs, grouped in attention order."""
-        self.require_current_sequence(owner)
-        return self._allocation_policy.block_ids(self.native_manager, owner)
-
-    def _blocks_from_ids(self, block_ids: Iterable[int]) -> list[KVCacheBlock]:
-        blocks = self.native_manager.block_pool.blocks
-        return [blocks[i] for i in block_ids]
-
-    def retain_blocks(self, block_ids: Sequence[int]) -> None:
-        """Keep one reference per page beyond the current reservation."""
-        self._allocation_policy.retain_blocks(self.native_manager, self._blocks_from_ids(block_ids))
-
-    def release_blocks(self, block_ids: Iterable[int]) -> None:
-        self._allocation_policy.release_blocks(self.native_manager, self._blocks_from_ids(block_ids))
-
-    def release(self, owner: DiffusionKVSequence) -> None:
-        self.require_current_sequence(owner)
-        self._allocation_policy.release(self.native_manager, owner)
-        del self.sequences[owner.request_id]
-
-    def close(self) -> None:
-        for sequence in tuple(self.sequences.values()):
-            self.release(sequence)
-
-
-class DiffusionKVWorkerState(_SequenceRegistry):
-    """Logical views over the Scheduler's pages, scoped to a single Worker.
-
-    Integers in a table remain live until their window, segment or ring
-    retires. During a dispatch the only writable slots are those in its
-    ordered page lists. Standalone execution and warmup use the full layout.
-    """
+class DiffusionKVWorkerState(_SequenceRegistry[_WorkerSequence]):
+    """Execution bindings and session lifetimes over Scheduler-owned pages."""
 
     def __init__(self, config: KVCacheConfig) -> None:
         super().__init__()
-        (group,) = config.kv_cache_groups
-        self.block_size = group.block_size
         self.num_blocks = config.num_blocks
         self.histories: OrderedDict[str, DiffusionKVHistory] = OrderedDict()
         self.active_histories: dict[str, DiffusionKVHistory] = {}
-        self._tables: dict[str, list[int]] = {}
-        self._live: set[int] = set()
-        self._pages: tuple[int, ...] | dict[str, tuple[int, ...]] | None = None
-        self._cursors: dict[str, int] = {}
+        self.pages: dict[str, tuple[int, ...]] | None = None
+        self.retiring_owner: str | None = None
 
     @contextmanager
-    def bind_pages(self, pages: tuple[int, ...] | dict[str, tuple[int, ...]]) -> Iterator[None]:
-        if self._pages is not None:
+    def bind_pages(self, pages: dict[str, tuple[int, ...]], retiring_owner: str | None = None) -> Iterator[None]:
+        if self.pages is not None:
             raise RuntimeError("Overlapping Scheduler KV dispatches")
-        self._pages = pages
-        self._cursors.clear()
+        self.pages = pages
+        self.retiring_owner = retiring_owner
         try:
             yield
         finally:
-            self._pages = None
-            self._cursors.clear()
+            self.pages = None
+            self.retiring_owner = None
 
     def get_num_free_blocks(self) -> int:
-        return self.num_blocks - 1 - len(self._live)
+        return self.num_blocks - 1 - sum(bool(page) for seq in self.sequences.values() for page in seq.block_ids)
 
-    def register_sequence(self, sequence: DiffusionKVSequence) -> None:
-        super().register_sequence(sequence)
-        self._tables[sequence.request_id] = []
-
-    def allocate(self, owner: DiffusionKVSequence, num_tokens: int) -> bool:
-        if num_tokens <= 0:
-            raise ValueError(f"num_tokens must be positive, got {num_tokens}")
-        table = self.block_ids(owner)[0]
-        count = -(-(owner.num_computed_tokens + num_tokens) // self.block_size) - len(table)
-        if count <= 0:
-            return True
-        key = ""
+    def available_pages(self, count: int) -> tuple[int, ...]:
+        """Pack variable-length segments or serve standalone warmup without a dispatch."""
         pages: Sequence[int]
-        if isinstance(self._pages, dict):
-            key = owner.request_id
-            if key not in self._pages:
-                raise RuntimeError(f"Missing Scheduler KV reservation for {key!r}")
-            pages = self._pages[key]
-        elif self._pages is None:
+        if self.pages is None:
             pages = range(1, self.num_blocks)
         else:
-            pages = self._pages
-        cursor = self._cursors.get(key, 0)
-        selected = []
-        for offset in range(len(pages)):
-            index = (cursor + offset) % len(pages)
-            page = pages[index]
-            if page in self._live:
-                continue
-            selected.append(page)
-            if len(selected) == count:
-                self._cursors[key] = (index + 1) % len(pages)
-                self._live.update(selected)
-                table.extend(selected)
-                return True
-        if self._pages is not None:
-            raise RuntimeError(f"Scheduler KV reservation exhausted for {owner.request_id!r}, need {count} pages")
-        return False
+            (pages,) = self.pages.values()
+        occupied = {page for seq in self.sequences.values() for page in seq.block_ids}
+        selected = tuple(islice((page for page in pages if page not in occupied), count))
+        if len(selected) != count:
+            raise RuntimeError(f"KV pool exhausted, need {count} pages")
+        return selected
 
-    def block_ids(self, owner: DiffusionKVSequence) -> BlockTable:
+    def release(self, owner: _WorkerSequence) -> None:
         self.require_current_sequence(owner)
-        return (self._tables[owner.request_id],)
-
-    def retire_range(self, owner: DiffusionKVSequence, start: int, end: int) -> None:
-        table = self.block_ids(owner)[0]
-        end = min(end, len(table))
-        if end > start:
-            self._live.difference_update(table[start:end])
-            table[start:end] = [0] * (end - start)
-
-    def release(self, owner: DiffusionKVSequence) -> None:
-        self.require_current_sequence(owner)
-        self._live.difference_update(self._tables.pop(owner.request_id))
         del self.sequences[owner.request_id]
 
     def get_or_create_history(
@@ -202,7 +121,9 @@ class DiffusionKVWorkerState(_SequenceRegistry):
         history = self.histories.get(owner)
         if history is None:
             while capacity is not None and len(self.histories) >= capacity:
-                oldest = next(iter(self.histories))
+                oldest = self.retiring_owner if self.pages is not None else next(iter(self.histories))
+                if oldest is None or oldest not in self.histories:
+                    raise RuntimeError("Missing Scheduler KV eviction target")
                 if oldest in self.active_histories:
                     raise RuntimeError("Cannot evict an active diffusion KV history")
                 (evict or self.release_history)(oldest)
@@ -252,8 +173,8 @@ class DiffusionKVWorkerState(_SequenceRegistry):
             self.release(sequence)
 
 
-class DiffusionKVCacheManager(DiffusionKVSequenceState):
-    """Scheduler-owned block reservations and atomic CFG admission."""
+class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
+    """Scheduler-owned reservations for complete requests and streaming executions."""
 
     def __init__(
         self,
@@ -268,7 +189,12 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
         prefix_caching_hash_algo: str = "sha256",
     ) -> None:
         self._requests: dict[str, tuple[tuple[DiffusionKVRequest, ...], DiffusionKVMetadata]] = {}
-        self._next_allocation_generation = 1
+        self._generations = count(1)
+        self._streaming_specs: tuple[StreamingKVConfig, ...] = ()
+        self._histories: list[OrderedDict[str, tuple[int, ...]]] = []
+        self._pending: list[dict[str, StreamingKVGrant]] = []
+        self._held: dict[int, KVCacheBlock] = {}
+        self._cancelled: set[str] = set()
         self.enable_prefix_caching = enable_prefix_caching
         if max_model_len is None or scheduler_block_size is None or hash_block_size is None:
             raise ValueError("Diffusion KV requires max_model_len, scheduler_block_size and hash_block_size")
@@ -281,7 +207,9 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
         if max_in_flight_tokens is not None and max_in_flight_tokens <= 0:
             raise ValueError(f"max_in_flight_tokens must be positive when provided, got {max_in_flight_tokens}")
         self._hash_function = get_hash_fn_by_name(prefix_caching_hash_algo)
-        native = KVCacheManager(
+        super().__init__()
+        self._allocation_policy = allocation_policy or NativeSequenceKVPolicy()
+        self.native_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
             max_model_len=max_model_len,
             scheduler_block_size=scheduler_block_size,
@@ -289,7 +217,6 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
             max_in_flight_tokens=max_in_flight_tokens,
             enable_caching=enable_prefix_caching,
         )
-        super().__init__(native, allocation_policy)
         self.max_model_len = max_model_len
         self.hash_block_size = hash_block_size
         self._empty_pool_num_free_blocks = self.native_manager.block_pool.get_num_free_blocks()
@@ -298,8 +225,202 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
         if self.has_request(owner):
             self.publish_request(owner)
 
+    @classmethod
+    def for_streaming(cls, specs: Sequence[StreamingKVConfig]) -> DiffusionKVCacheManager:
+        # PP stages may own different layers. Every ID must fit the smallest
+        # Worker allocation, regardless of the size of its layer tensors.
+        config = min((spec.config for spec in specs), key=lambda config: config.num_blocks)
+        size = specs[0].block_size
+        if any(spec.block_size != size or spec.max_batch_size <= 0 for spec in specs):
+            raise ValueError("Streaming KV requires a common block size and positive batch sizes")
+        manager = cls(config, max_model_len=config.num_blocks * size, scheduler_block_size=size, hash_block_size=size)
+        manager._streaming_specs = tuple(specs)
+        # Commits replace a history snapshot. Matching ranks share one table.
+        manager._histories = [OrderedDict()] * len(specs)
+        return manager
+
+    @property
+    def is_streaming(self) -> bool:
+        return bool(self._streaming_specs)
+
+    def schedule(self, output: DiffusionSchedulerOutput) -> None:
+        if self.is_streaming and output.scheduled_request_ids:
+            targets = [
+                spec.requirements(output, history)
+                for spec, history in zip(self._streaming_specs, self._histories, strict=True)
+            ]
+            output.kv_metadata_by_rank = self._reserve(targets)
+
+    def reserve_undo(self, owner: str) -> tuple[dict[str, DiffusionKVMetadata], ...]:
+        return self._reserve(
+            [
+                [DiffusionKVRequirement(owner, owner, spec.undo_blocks if owner in history else 0, undo=True)]
+                for spec, history in zip(self._streaming_specs, self._histories, strict=True)
+            ]
+        )
+
+    def _reserve(self, targets: list[list[DiffusionKVRequirement]]) -> tuple[dict[str, DiffusionKVMetadata], ...]:
+        if self._pending:
+            raise RuntimeError("Previous streaming KV execution has not retired")
+        generation = next(self._generations)
+        try:
+            tables: list[dict[str, DiffusionKVMetadata]] = []
+            for rank, requests in enumerate(targets):
+                history = self._histories[rank]
+                spec = self._streaming_specs[rank]
+                if (
+                    rank
+                    and requests == targets[0]
+                    and history == self._histories[0]
+                    and spec.max_batch_size == self._streaming_specs[0].max_batch_size
+                ):
+                    self._pending.append(self._pending[0])
+                    tables.append(tables[0])
+                    continue
+                grants = self._grant(requests, history, generation, spec.max_batch_size)
+                self._pending.append(grants)
+                tables.append({rid: grant.metadata(spec.block_size) for rid, grant in grants.items()})
+            return tuple(tables)
+        except Exception:
+            self._retire()
+            raise
+
+    def _grant(
+        self,
+        targets: list[DiffusionKVRequirement],
+        history: OrderedDict[str, tuple[int, ...]],
+        generation: int,
+        max_batch_size: int,
+    ) -> dict[str, StreamingKVGrant]:
+        # A rank with a different request or undo result can reuse IDs held
+        # only on peers. Each ID has one native reference across all ranks.
+        available: Iterator[int] = iter(())
+        if self._pending or any(other is not history for other in self._histories):
+            resident = {page for pages in history.values() for page in pages}
+            available = (page for page in tuple(self._held) if page not in resident)
+        grants = {}
+        lanes: list[tuple[int, ...]] = []
+        for target in sorted(targets, key=lambda t: (t.temporary, -t.num_blocks)):
+            retained = history.get(target.victim or target.owner_id, ())
+            if target.temporary and len(lanes) >= max_batch_size:
+                pages = lanes[len(lanes) % max_batch_size][: target.num_blocks]
+            else:
+                reuse = retained[: target.num_blocks] if target.reuse else ()
+                count = target.num_blocks - len(reuse)
+                fresh = tuple(islice(available, count))
+                if len(fresh) < count:
+                    blocks = self._allocation_policy.reserve_blocks(self.native_manager, count - len(fresh))
+                    self._held.update((block.block_id, block) for block in blocks)
+                    fresh += tuple(block.block_id for block in blocks)
+                pages = fresh + reuse
+            if target.temporary:
+                lanes.append(pages)
+            grants[target.request_id] = StreamingKVGrant(target, generation, pages, retained)
+        return grants
+
+    def _retire(self) -> None:
+        """Keep one reference per ID until the last Worker drops it."""
+        if self._held:
+            histories = {id(history): history for history in self._histories}
+            live = {page for history in histories.values() for pages in history.values() for page in pages}
+            released = [self._held.pop(page) for page in self._held.keys() - live]
+            self._allocation_policy.release_blocks(self.native_manager, released)
+        self._pending.clear()
+        self._cancelled.clear()
+
+    def _commit(self, updates: list[list[DiffusionKVCommit]]) -> None:
+        histories: list[OrderedDict[str, tuple[int, ...]]] = []
+        for previous, grants, commits in zip(self._histories, self._pending, updates, strict=True):
+            if histories and grants is self._pending[0] and commits == updates[0]:
+                histories.append(histories[0])
+                continue
+            history = previous.copy()
+            histories.append(history)
+            for commit in commits:
+                if not commit.admitted:
+                    continue
+                target = grants[commit.request_id].target
+                owner = target.owner_id
+                if target.victim is not None:
+                    history.pop(target.victim, None)
+                cancelled = owner == commit.request_id and owner in self._cancelled
+                if cancelled or not (commit.block_ids or commit.keep_owner or target.undo):
+                    history.pop(owner, None)
+                else:
+                    history[owner] = commit.block_ids
+                    if not target.undo:
+                        history.move_to_end(owner)
+        self._histories = histories
+        self._retire()
+
+    def update(self, output: DiffusionSchedulerOutput, results: BaseRunnerOutput) -> None:
+        if not output.kv_metadata_by_rank:
+            return
+        if len(self._pending) != len(output.kv_metadata_by_rank):
+            raise RuntimeError("Mismatched streaming KV dispatch")
+        updates: list[list[DiffusionKVCommit]] = []
+        for rank, (grants, tables) in enumerate(zip(self._pending, output.kv_metadata_by_rank, strict=True)):
+            if tables.keys() != grants.keys():
+                raise RuntimeError("Mismatched streaming KV dispatch")
+            updates.append([])
+            for rid, metadata in tables.items():
+                entry = results.get_request_output(rid)
+                commits = getattr(results, "kv_commits", ()) or (entry.kv_commits if entry is not None else ())
+                if not commits and entry is not None and entry.result is not None:
+                    commits = entry.result.kv_commits
+                if len(commits) != len(self._pending) or rid not in commits[rank]:
+                    raise RuntimeError(f"Missing streaming KV commit for {rid!r}")
+                commit = commits[rank][rid]
+                if metadata.request_id != rid or metadata.allocation_generation != commit.allocation_generation:
+                    raise RuntimeError("Invalid streaming KV commit")
+                grants[rid].validate(commit)
+                updates[rank].append(commit)
+        self._commit(updates)
+
+    def cancel(self, rid: str) -> None:
+        if not self.is_streaming:
+            return
+        if any(rid in grants for grants in self._pending):
+            self._cancelled.add(rid)
+        else:
+            self.release_history(rid)
+
+    def undo(self, owner: str, replies: Sequence[object]) -> None:
+        if not self._pending or len(replies) != len(self._pending):
+            raise RuntimeError("Missing rank-local KV undo confirmation")
+        updates: list[list[DiffusionKVCommit]] = []
+        frames = set()
+        for grants, reply in zip(self._pending, replies, strict=True):
+            grant = grants.get(owner)
+            if grant is None or not grant.target.undo:
+                raise RuntimeError("Missing streaming KV undo reservation")
+            if not isinstance(reply, dict) or "frame_start" not in reply:
+                raise RuntimeError("Missing rank-local KV undo confirmation")
+            frame = reply["frame_start"]
+            if frame is not None and (type(frame) is not int or frame < 0):
+                raise RuntimeError("Invalid streaming KV undo frame boundary")
+            frames.add(frame)
+            updates.append([])
+            if frame is not None:
+                commit = reply.get("kv_commit")
+                if not isinstance(commit, DiffusionKVCommit) or not commit.admitted:
+                    raise RuntimeError("Missing rank-local KV undo commit")
+                grant.validate(commit)
+                updates[-1].append(commit)
+        if len(frames) != 1:
+            raise RuntimeError("Streaming KV ranks disagree on the undo frame boundary")
+        self._commit(updates)
+        for reply in replies:
+            if isinstance(reply, dict):
+                reply.pop("kv_commit", None)
+
     def release_history(self, owner: str) -> None:
         self.free_request(owner)
+        for history in self._histories:
+            history.pop(owner, None)
+        # A confirmed close/reset can also retire an unconfirmed undo RPC.
+        if not self._pending or any(owner in grants and grants[owner].target.undo for grants in self._pending):
+            self._retire()
 
     def _prepare_block_hashes(self, requests: Sequence[DiffusionKVRequest]) -> None:
         if not self.enable_prefix_caching:
@@ -347,22 +468,14 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
                         unique[id(block)] = block
         return list(unique.values())
 
-    def _get_empty_pool_required_blocks(
+    def _required_suffix_blocks(
         self,
         requests: Sequence[DiffusionKVRequest],
         computed_blocks: Sequence[KVCacheBlocks],
         cached_prefix_len: int,
     ) -> int:
-        """Return the minimum physical capacity for one public request.
-
-        Cached CFG rows may point to the same physical blocks. Count those hit
-        blocks once, then ask the native coordinator how many additional blocks
-        each row needs for its suffix. This gives an admission bound that still
-        works for warm requests and does not over-count shared prefix pages.
-        """
-
+        """Count new pages across CFG rows, excluding already counted prefix hits."""
         coordinator = self.native_manager.coordinator
-        unique_hit_blocks = len(self._unique_blocks(computed_blocks))
         suffix_blocks = 0
         for request, hit in zip(requests, computed_blocks, strict=True):
             native_required = coordinator.get_num_blocks_to_allocate(
@@ -375,19 +488,10 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
                 num_tokens_main_model=request.num_tokens,
                 apply_admission_cap=True,
             )
+            # Native admission also charges hits that must leave the free queue.
             evictable_hits = sum(block.ref_cnt == 0 and not block.is_null for group in hit.blocks for block in group)
             suffix_blocks += max(native_required - evictable_hits, 0)
-        # ``get_num_blocks_to_allocate`` includes evictable hit pages because
-        # the live free-capacity check must first remove them from the free
-        # queue. They are already part of the pool's physical capacity, so do
-        # not count them a second time in this empty-pool bound.
-        return unique_hit_blocks + suffix_blocks
-
-    def next_allocation_generation(self) -> int:
-        """Order new allocations and executions that reuse an entire resident table."""
-        generation = self._next_allocation_generation
-        self._next_allocation_generation += 1
-        return generation
+        return suffix_blocks
 
     def has_request(self, public_request_id: str) -> bool:
         return public_request_id in self._requests
@@ -441,10 +545,9 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
             )
             for result in hit_results
         ]
-        required_blocks = self._get_empty_pool_required_blocks(
-            requests,
-            computed_blocks,
-            cached_prefix_len,
+        pinned_blocks = self._unique_blocks(computed_blocks)
+        required_blocks = len(pinned_blocks) + self._required_suffix_blocks(
+            requests, computed_blocks, cached_prefix_len
         )
         if required_blocks > self._empty_pool_num_free_blocks:
             raise DiffusionKVAdmissionError(
@@ -454,7 +557,6 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
             )
 
         sequence_metadata: list[DiffusionKVSequenceMetadata] = []
-        pinned_blocks = self._unique_blocks(computed_blocks)
         if pinned_blocks:
             # All CFG lookups happen before allocation so they can share one
             # execution boundary. Pin every distinct hit until each native
@@ -465,7 +567,7 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
             for request, hit, blocks in zip(requests, hit_results, computed_blocks, strict=True):
                 self.register_sequence(request)
                 request.shared_prefix_boundary = hit[2]
-                if not self.allocate(request, request.seq_len - cached_prefix_len, prefix=(blocks, cached_prefix_len)):
+                if not self._allocation_policy.allocate(native, request, blocks, cached_prefix_len):
                     return None
                 request.num_computed_tokens = cached_prefix_len
                 sequence_metadata.append(
@@ -474,13 +576,13 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
                         prefix_len=request.prefix_len,
                         target_len=request.target_len,
                         seq_len=request.seq_len,
-                        block_ids=self.block_ids(request),
+                        block_ids=self._allocation_policy.block_ids(native, request),
                         cached_prefix_len=cached_prefix_len,
                     )
                 )
             metadata = DiffusionKVMetadata(
                 request_id=public_request_id,
-                allocation_generation=self.next_allocation_generation(),
+                allocation_generation=next(self._generations),
                 sequences=tuple(sequence_metadata),
             )
             self._requests[public_request_id] = (requests, metadata)
@@ -516,6 +618,11 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
         except KeyError as exc:
             raise KeyError(f"Diffusion KV request {public_request_id!r} is not allocated") from exc
 
+    def release(self, owner: DiffusionKVRequest) -> None:
+        self.require_current_sequence(owner)
+        self._allocation_policy.release(self.native_manager, owner)
+        del self.sequences[owner.request_id]
+
     def free_request(self, public_request_id: str) -> None:
         allocation = self._requests.pop(public_request_id, None)
         if allocation is not None:
@@ -523,6 +630,10 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
                 self.release(request)
 
     def close(self) -> None:
+        for history in self._histories:
+            history.clear()
+        self._retire()
         for public_request_id in tuple(self._requests):
             self.free_request(public_request_id)
-        super().close()
+        for sequence in tuple(self.sequences.values()):
+            self.release(sequence)

@@ -279,6 +279,8 @@ class SupportsNoisyPPKV(Protocol):
 
     def bind_rank(self, rank: int, pp_group: Any | None) -> None: ...
 
+    def can_admit(self, req: str) -> bool: ...
+
     def begin_request(
         self,
         req: str,
@@ -355,7 +357,7 @@ class ARDiffusionCellContext:
         ):
             return False
         # One live ring per admitted request, including ticks where stage zero is idle.
-        if len(pending) >= self.spec.max_batch_size:
+        if len(pending) >= self.spec.max_batch_size or (pending and not self.kv.can_admit(req)):
             return False
         inflight_tokens = {self.kv.chunk_tokens(item.req) for item in self.inflight}
         if inflight_tokens and chunk_tokens not in inflight_tokens:

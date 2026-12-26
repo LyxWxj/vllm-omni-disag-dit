@@ -48,7 +48,7 @@ def test_noisy_mode_uses_the_common_ar_cache_owner():
     cache = _cache(num_planes=2)
 
     assert cache.noisy is not None
-    assert cache.noisy.cache_manager is cache.cache_manager
+    assert cache.noisy.cache is cache
     assert cache.noisy.cache.blocks is cache.diffusion_kv_backend.block_cache
 
 

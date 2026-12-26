@@ -117,7 +117,7 @@ policy member functions bound to its native `KVCacheManager`. Its MoT
 instance runs in the Scheduler, groups and atomically allocates the internal
 sequences for one request, then publishes `DiffusionKVMetadata` over the
 Worker-owned physical pool. AR-Diffusion uses the same manager to reserve
-rank-local native blocks in the Scheduler. Worker-local execution state binds
+one set of block IDs across PP stages. Worker-local execution state binds
 the reserved IDs to window, segment and NoisyKV attention views. The
 [AR KV backend contract](ar_diffusion_kv_backends.md#scheduler-reservations)
 describes the reservation metadata.

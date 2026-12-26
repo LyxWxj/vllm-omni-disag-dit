@@ -77,7 +77,7 @@ def test_paged_prepare_reserves_every_chunk_before_attention(mocker):
     cache, state = _paged()
     task = PagedKVTask("positive", 8, True)
     owner = state.adapter("positive")
-    allocate = mocker.spy(cache.cache_manager, "allocate")
+    allocate = mocker.spy(cache, "allocate_token_slots")
 
     layers = state.prepare((task,))[0]
     table = cache.block_table(owner)
@@ -153,7 +153,7 @@ def test_worker_state_owns_real_backend_history_and_release(kind):
         table = cache.noisy.policy("session").block_ids
         manager.finish_request("session")
         assert not manager.active_histories
-        assert table == tuple(manager.block_ids(sequence)[0])
+        assert table == sequence.block_ids
     elif kind == "segmented":
         from tests.diffusion.ar_diffusion.test_segmented_kv import append, make_cache, make_state
 
@@ -227,7 +227,7 @@ def test_paged_backend_stale_boundary_and_closed_rules():
     state.close()
     with pytest.raises(RuntimeError, match="closed"):
         state.prepare((task,))
-    assert not cache._adapters
+    assert not cache.cache_manager.sequences
 
 
 class _FailingRecvHandle:
@@ -335,7 +335,7 @@ def test_shared_cache_new_state_continuation_reads_and_replaces_history():
     assert cache.cache_manager.histories["session"] is continuation
     with pytest.raises(RuntimeError, match="another state"):
         first.release_history("session")
-    cache.noisy.release_session("session")
+    cache.cache_manager.release_history("session")
     assert not cache.cache_manager.sequences and not cache.cache_manager.histories
 
 
@@ -348,7 +348,7 @@ def test_noisy_invalid_lengths_do_not_admit_owner(length):
     assert not cache.cache_manager.active_histories and not cache.cache_manager.sequences
 
 
-def test_noisy_cache_release_session_owns_active_state_cleanup():
+def test_noisy_history_release_owns_active_state_cleanup():
     cache = _cache()
     state = NoisyKVState(cache)
     plan = _history_plan()
@@ -356,6 +356,6 @@ def test_noisy_cache_release_session_owns_active_state_cleanup():
     cell = next(plan_cell for plan_cell in (plan.task(0, 0),) if plan_cell is not None)
     # A real prepared allocation makes the public cache operation observable.
     state.prepare((("session", cell),))
-    cache.noisy.release_session("session")
+    cache.cache_manager.release_history("session")
     assert "session" not in cache.cache_manager.active_histories
     assert "session" not in cache.cache_manager.sequences

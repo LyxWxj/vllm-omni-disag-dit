@@ -197,12 +197,12 @@ def test_native_control_plane_config_initializes_scheduler() -> None:
         kv_vllm_config=vllm_config,
     )
 
-    assert scheduler._diffusion_kv_manager is not None
-    assert scheduler.streaming_kv is None
+    assert scheduler.kv_cache_manager is not None
+    assert not scheduler.kv_cache_manager.is_streaming
     with pytest.raises(ValueError, match="cannot own the same stage"):
         scheduler.initialize_streaming_kv([streaming])
     scheduler.close()
-    assert scheduler._diffusion_kv_manager is None
+    assert scheduler.kv_cache_manager is None
 
 
 def test_dense_config_keeps_new_paged_sizing_inputs_inactive() -> None:

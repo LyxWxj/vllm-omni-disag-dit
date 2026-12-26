@@ -198,7 +198,7 @@ def test_vidu_paged_avatar_keeps_sink_and_exact_audio_spans():
         audio = torch.full((a, 2, 4), float(index + 10))
         history.append([(video, -video, audio, -audio)] * 2, sink_chunks=1, window_chunks=2)
     owner.close()
-    assert not pool._adapters
+    assert not pool.cache_manager.sequences
 
 
 @pytest.mark.parametrize("task", ["avatar", "editing"])
@@ -322,7 +322,7 @@ def test_vidu_moe_backbone_paged_kv_history_and_eviction(task, monkeypatch):
 
     assert backbone.history == ((), ())
     owner.close()
-    assert not pool._adapters
+    assert not pool.cache_manager.sequences
 
 
 def test_vidu_realtime_cpu_offload_moves_stages_back_to_cpu_on_close(tmp_path, monkeypatch):

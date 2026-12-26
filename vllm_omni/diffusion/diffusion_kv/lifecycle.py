@@ -14,9 +14,8 @@ class KVBackend(Protocol[TaskT, ViewT]):
     """Execution boundary shared by chunk-window and Cell backends.
 
     Tasks and views remain backend-specific: no implicit layout conversion.
-    Prepare returns borrowed read/write views, valid through that forward;
-    callers complete model work before publish, transfers and last-use eviction.
-    Publish confirms successful writes; it does not synchronize GPU computation.
+    Prepare returns borrowed read/write views valid through that forward.
+    Publish confirms successful writes before transfers and storage reuse.
     Retention policy and finish/release owners are described by KVCacheLifecycle.
     A failed forward must be retired by backend cleanup, never published.
     """
@@ -33,8 +32,8 @@ class KVBackend(Protocol[TaskT, ViewT]):
 class KVCacheLifecycle(Protocol[OwnerT]):
     """Separate completion of a compute request from release of its history.
 
-    Owners are backend-local identities, not necessarily service request IDs.
-    Legacy uses a session/branch adapter; Noisy KV uses a version namespace.
+    Windowed KV uses a session/branch adapter. Noisy KV uses a session ID
+    or a temporary request ID as the owner of a block table.
     Layout, history selection and logical allocation granularity stay with the
     backend. Callers must stop model computation before either operation;
     backends additionally complete their outstanding storage communication

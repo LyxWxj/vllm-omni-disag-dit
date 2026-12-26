@@ -23,7 +23,7 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     union_wait_ready,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
-from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache, ARDiffusionRequestAdapter
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedLayerInputs,
     _layer_idx_tensor,
@@ -188,6 +188,7 @@ class NoisyKVTransport:
 class NoisyKVPolicy:
     """Resolve Cell dependencies into a fixed ring shared across all local layers."""
 
+    request_id: str
     schedule: CellSchedule
     chunk_tokens: int
     block_ids: tuple[int, ...]
@@ -210,22 +211,17 @@ class NoisyKVPolicy:
         return 0
 
 
-class NoisyKVSequence(ARDiffusionRequestAdapter):
-    policy: NoisyKVPolicy
-
-
 class NoisyKVAdapter:
     """NoisyKV policy and transport over an ``ARDiffusionKVCache`` allocation."""
 
     def __init__(self, owner: ARDiffusionKVCache, spec: ARDiffusionNoisyKVSpec, layer_offset: int) -> None:
-        self.cache_manager = owner.cache_manager
         self.cache = owner
         self.spec = spec
         self.layer_offset = layer_offset
         self.transport = NoisyKVTransport(self)
 
     def policy(self, req: str) -> NoisyKVPolicy:
-        return cast(NoisyKVSequence, self.cache_manager.sequences[req]).policy
+        return cast(NoisyKVPolicy, self.cache.cache_manager.sequences[req])
 
     def local_layer(self, cell: Cell) -> int:
         layer = cell[2] - self.layer_offset
@@ -251,9 +247,6 @@ class NoisyKVAdapter:
             layer = self.cache.diffusion_kv_backend.layer_storage(self.local_layer(cell), plane)
             layer.keys[block, : len(keys)].copy_(keys)
             layer.values[block, : len(values)].copy_(values)
-
-    def release_session(self, session_id: str) -> None:
-        self.cache_manager.release_history(session_id)
 
 
 class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCacheLifecycle[str]):
@@ -299,6 +292,16 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
     def wait_sends(self) -> None:
         self.noisy.transport.wait_sends()
 
+    def can_admit(self, req: str) -> bool:
+        """A shared temporary ring is writable after its prior invocation drains."""
+        manager = self.cache.cache_manager
+        if manager.pages is None:
+            return True
+        if req not in manager.pages:
+            raise RuntimeError(f"Missing Scheduler KV reservation for {req!r}")
+        pages = set(manager.pages[req])
+        return all(owner == req or pages.isdisjoint(seq.block_ids) for owner, seq in manager.sequences.items())
+
     def begin_request(self, req: str, plan: CellPlan, *, chunk_tokens: int, persist: bool = False) -> None:
         spec = self.noisy.spec
         schedule = plan.schedule
@@ -324,22 +327,19 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             if previous.schedule.chunk_end != schedule.chunk_base:
                 raise ValueError(f"session {req!r} expected chunk_base={previous.schedule.chunk_end}")
             table = previous.block_ids
-            sequence = cast(NoisyKVSequence, manager.sequences[req])
         else:
             if schedule.chunk_base and (schedule.kv_history_chunks or schedule.same_step_has_sink):
                 raise ValueError(f"session {req!r} missing history for chunk_base={schedule.chunk_base}")
             count = NoisyKVPolicy.required_blocks(schedule)
-            tokens = count * spec.max_chunk_tokens
-            sequence = NoisyKVSequence(req, chunk_size=tokens)
-            manager.register_sequence(sequence)
-            try:
-                if not manager.allocate(sequence, tokens):
-                    raise RuntimeError(f"Noisy KV pool exhausted for {req!r}, need {count} blocks")
-                table = tuple(manager.block_ids(sequence)[0])
-            except Exception:
-                manager.release(sequence)
-                raise
-        sequence.policy = NoisyKVPolicy(schedule, chunk_tokens, table)
+            if manager.pages is None:
+                table = manager.available_pages(count)
+            else:
+                if not self.can_admit(req):
+                    raise RuntimeError("Scheduler KV ring is still in use")
+                table = manager.pages[req]
+                if len(table) != count:
+                    raise ValueError("Scheduler KV ring size does not match the Cell schedule")
+        manager.sequences[req] = NoisyKVPolicy(req, schedule, chunk_tokens, table)
         manager.activate_history(req, self)
         self._plans[req] = plan
         if persist:
@@ -357,9 +357,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         if owner in self._persistent:
             self.noisy.transport.drain(owner)
             self.cache.cache_manager.deactivate_history(owner, self)
-            self._persistent.remove(owner)
-            self._plans.pop(owner)
-            self._prepared_tasks = {task for task in self._prepared_tasks if task[0] != owner}
+            self._clear_request(owner)
         else:
             self.end_request(owner)
 
@@ -377,6 +375,9 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             self.noisy.transport.drain(req)
             manager.release(manager.sequences[req])
         manager.forget_history(req, self)
+        self._clear_request(req)
+
+    def _clear_request(self, req: str) -> None:
         self._plans.pop(req, None)
         self._persistent.discard(req)
         self._prepared_tasks = {task for task in self._prepared_tasks if task[0] != req}
@@ -386,7 +387,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         if any(state is not self for state in manager.active_histories.values()):
             raise RuntimeError("Cannot reset a Noisy KV cache with requests active in another state")
         for req in tuple(manager.histories):
-            self.noisy.release_session(req)
+            manager.release_history(req)
         self._inflight = ()
         self._clear_prepare_caches()
 
@@ -514,7 +515,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
                     )
                 ]
             )
-        self._prepared_tasks.update((req, task) for req, task in tasks)
+        self._prepared_tasks.update(tasks)
         return batch
 
     def publish(self, tasks: Sequence[tuple[str, Cell]]) -> None:
@@ -526,7 +527,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
                 raise RuntimeError(f"Noisy KV task {task} was not prepared for owner {req!r}")
         for req, task in tasks:
             self.noisy.publish_sink(req, task)
-        self._prepared_tasks.difference_update((req, task) for req, task in tasks)
+        self._prepared_tasks.difference_update(tasks)
 
     def exchange(self, slot: int) -> None:
         self.noisy.transport.exchange(union_transfers(self._inflight, slot), rank=self._rank, pp_group=self._pp_group)

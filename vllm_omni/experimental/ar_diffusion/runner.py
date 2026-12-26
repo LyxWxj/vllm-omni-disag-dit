@@ -32,15 +32,12 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     SupportsARDiffusionPipeline,
     SupportsARDiffusionRequestAdmission,
     SupportsARDiffusionWarmup,
-    SupportsNoisyKVSchedule,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
 from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVState
-from vllm_omni.experimental.ar_diffusion.kv_cache.paged import visible_window_blocks
 from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import ARKVSchedule, NoisyKVSchedule, request_session
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
-from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
@@ -161,11 +158,10 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         super().__init__(vllm_config, od_config, device)
         self.ar_diffusion_kv_config = resolve_ar_diffusion_kv_config(od_config)
         self.kv_cache: ARDiffusionKVCache | None = None
+        self._noisy_kv_policy: NoisyKVSchedule | None = None
         self._ar_diffusion_capability: SupportsARDiffusionPipeline | None = None
-        self._ar_diffusion_noisy_kv_capability: SupportsARDiffusionNoisyKV | None = None
         self._ar_diffusion_kv_cache_spec: ARDiffusionKVCacheSpec | None = None
         self._sessions: OrderedDict[str, ARDiffusionKVState] = OrderedDict()
-        self._session_capacity = 0
         self._perf_e2e_times: list[float] = []
         # Wall-clock start of each request's in-flight stepwise chunk, so
         # ``_perf_e2e_times`` keeps one entry per AR block in both execution
@@ -177,11 +173,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         cache = self.kv_cache
         if cache is None:
             return None
-        if cache.noisy is not None:
-            if not isinstance(self.pipeline, SupportsNoisyKVSchedule):
-                raise TypeError("Scheduler-managed Noisy KV requires ar_diffusion_kv_planner()")
-            policy = NoisyKVSchedule(self.pipeline.ar_diffusion_kv_planner())
-            return StreamingKVConfig(cache.kv_cache_config, policy, cache.max_batch_size, dp_rank)
+        if self._noisy_kv_policy is not None:
+            return StreamingKVConfig(cache.kv_cache_config, self._noisy_kv_policy, cache.max_batch_size, dp_rank)
         spec = self._ar_diffusion_kv_cache_spec
         assert spec is not None
 
@@ -193,18 +186,13 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             else:
                 count = -(-(cache.spec.chunk_size * (cache.frames_per_block + prefill)) // cache.block_size)
                 if spec.multi_block_rollout:
-                    count += visible_window_blocks(
-                        chunk_size=cache.spec.chunk_size,
-                        block_size=cache.block_size,
-                        sink_tokens=cache.spec.sink_chunks * cache.spec.chunk_size,
-                        window_tokens=cache.spec.sliding_window,
-                    )
+                    count += cache.spec.visible_blocks
             return count * cache.num_local_kv_branches
 
         window = ARKVSchedule(
             pages(0),
             pages(spec.prefill_frames),
-            self._session_capacity,
+            cache.session_capacity,
             spec.multi_block_rollout or spec.segmented is not None,
             self.od_config.step_execution,
         )
@@ -244,9 +232,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         cache = self.kv_cache
         assert cache is not None
         self._kv_rejected = False
-        installed = cache.diffusion_kv_backend.install_block_tables(
-            metadata, num_blocks=cache.num_blocks, block_size=cache.spec.block_size
-        )
+        installed = cache.diffusion_kv_backend.install_block_tables(metadata)
         if cache.noisy is None:
             (item,) = metadata.values()
             expected = item.request_id
@@ -260,14 +246,20 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 raise ValueError("AR KV owner mismatch")
             if self.retained_kv(item.retiring_owner or expected) != item.retained_block_ids:
                 raise ValueError("AR KV history differs from the Scheduler table")
-            # All local branches and immutable segments share one execution.
-            with cache.cache_manager.bind_pages(installed[item.request_id]):
+            pages = installed[item.request_id]
+            state = self._sessions.get(expected)
+            if state is not None and cache.segmented_spec is None:
+                spec = self._ar_diffusion_kv_cache_spec
+                assert spec is not None
+                pages = state.window_grant(pages, item.retained_block_ids if spec.multi_block_rollout else ())
+            with cache.cache_manager.bind_pages({expected: pages}, item.retiring_owner):
                 yield
             return
 
+        assert self._noisy_kv_policy is not None
         tables = {}
         for req in requests:
-            binding = kv_request_binding(req)
+            binding = self._noisy_kv_policy.binding(req)
             owner = binding.owner
             item = metadata[req.request_id]
             if item.owner_id != owner or owner in tables:
@@ -288,10 +280,10 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             self.release_step_requests(request_ids)
         else:
             for req in requests:
-                if self.kv_cache is not None and self.kv_cache.noisy is not None:
-                    self.release_noisy_kv(kv_request_binding(req).owner)
+                if self._noisy_kv_policy is not None:
+                    self.release_noisy_kv(self._noisy_kv_policy.binding(req).owner)
                 else:
-                    self.close_session(self._request_session(req)[0])
+                    self.close_session(request_session(req)[0])
 
     @staticmethod
     def _require_capability(pipeline: object) -> SupportsARDiffusionPipeline:
@@ -314,10 +306,9 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             if self.kv_cache is not None:
                 self.kv_cache.close()
             self._ar_diffusion_capability = None
-            self._ar_diffusion_noisy_kv_capability = None
+            self._noisy_kv_policy = None
             self._ar_diffusion_kv_cache_spec = None
             self.kv_cache = None
-            self._session_capacity = 0
             self._active_stepwise_request_id = None
             self._stepwise_chunk_started.clear()
             super().close_weight_runtime()
@@ -391,7 +382,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             raise ValueError(f"pipeline_parallel_size={pp_world} must be divisible by step_replicas={step_replicas}")
         layer_groups = pp_world // step_replicas
         max_batch_size = int(stage_cfg.get("max_batch_size", 1) or 1)
-        self._ar_diffusion_noisy_kv_capability = capability
+        policy = capability.ar_diffusion_kv_planner()
         avail = self._available_memory_bytes() if available_bytes is None else available_bytes
         layer_offset = int(getattr(getattr(self.pipeline, "transformer", None), "start_layer", 0) or 0)
         self.kv_cache = ARDiffusionKVCache.for_noisy(
@@ -404,6 +395,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             layer_offset=layer_offset,
             kv_backend=self.diffusion_kv_backend,
         )
+        self._noisy_kv_policy = policy
         logger.info(
             "AR-Diffusion noisy KV: capacity=%d reserved_bytes=%d layers=%d H=%d G=%d R=%d S=%d planes=%d",
             self.kv_cache.capacity,
@@ -503,7 +495,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             kv_backend=self.diffusion_kv_backend,
         )
         self._sessions = cast(OrderedDict[str, ARDiffusionKVState], self.kv_cache.cache_manager.histories)
-        self._session_capacity = self.kv_cache.session_capacity
         logger.info(
             "AR-Diffusion KV cache: blocks=%d layers=%d local_kv_heads=%d head_size=%d "
             "tokens/frame=%d frames/block=%d scratch-frames/branch=%d window=%d sink=%d kv_branches=%s cross=%s "
@@ -522,7 +513,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 name: (length, spec.cross_attention_kv_heads.get(name, spec.num_kv_heads))
                 for name, length in spec.cross_attention_lengths.items()
             },
-            self._session_capacity,
+            self.kv_cache.session_capacity,
             spec.session_capacity,
         )
 
@@ -553,11 +544,9 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         suppress_errors: bool = False,
     ) -> None:
         """One release path for reset, close, eviction, and failed forwards."""
-        state = self._sessions.get(session_id)
         errors: list[Exception] = []
-        if state is not None:
+        if self.kv_cache is not None:
             try:
-                assert self.kv_cache is not None
                 self.kv_cache.cache_manager.release_history(session_id)
             except Exception as exc:  # noqa: BLE001 - notify the pipeline even if pool cleanup fails
                 errors.append(exc)
@@ -570,11 +559,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                     capability.close_ar_diffusion_session(session_id)
             except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
                 errors.append(exc)
-        # Noisy PP sessions share the same outer session_id; reset/close must drop them too.
-        try:
-            self.release_noisy_kv(session_id)
-        except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
-            errors.append(exc)
         logger.debug("AR-Diffusion released session=%s reason=%s", session_id, reason)
         if errors:
             if suppress_errors:
@@ -615,11 +599,9 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         return self.kv_cache.cache_manager.get_or_create_history(
             session_id,
             lambda: self._new_session_state(session_id),
-            capacity=self._session_capacity,
+            capacity=self.kv_cache.session_capacity,
             evict=partial(self._release_session, reset_model=False, reason="lru_eviction"),
         )
-
-    _request_session = staticmethod(request_session)
 
     @contextmanager
     def _bound_ar_session(
@@ -697,94 +679,37 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         """
         self.release_step_requests(getattr(scheduler_output, "finished_req_ids", None) or ())
 
-    @staticmethod
-    def _noisy_kv_id(req: OmniDiffusionRequest) -> tuple[str, bool, bool, bool]:
-        """Return ``(kv_id, persist, reset, close)`` from request fields only.
-
-        Shared by ``execute_model`` and ``execute_model_batch``. An explicit
-        ``session_id`` is the pool key and may retain history across requests;
-        otherwise the request id is ephemeral and blocks are released after
-        the forward.
-        """
-        binding = kv_request_binding(req)
-        return binding.owner, binding.persist, binding.reset, binding.close
-
     def release_noisy_kv(self, kv_id: str) -> None:
         """Drop retained Noisy PP blocks for ``kv_id`` via the cache owner."""
         cache = self.kv_cache
         if cache is None or cache.noisy is None:
             return
-        cache.noisy.release_session(kv_id)
+        cache.cache_manager.release_history(kv_id)
         logger.debug("AR-Diffusion released noisy KV id=%s", kv_id)
 
-    def _bound_noisy_kv(self) -> AbstractContextManager[None]:
-        """Bind the already-built Noisy KV pool for one mainline invocation."""
-        capability = self._ar_diffusion_noisy_kv_capability
-        cache = self.kv_cache
-        if capability is None or cache is None or cache.noisy is None:
-            raise RuntimeError("Noisy KV capability missing after initialization")
-        state = NoisyKVState(cache)
-        return capability.bind_ar_diffusion_noisy_kv(state)
-
-    def _scheduled_noisy_kv_lifecycles(
-        self, scheduler_output: DiffusionSchedulerOutput
-    ) -> list[tuple[str, bool, bool, bool]]:
-        """Collect ``(kv_id, persist, reset, close)`` for each scheduled new request."""
-        entries: list[tuple[str, bool, bool, bool]] = []
-        for new_req in getattr(scheduler_output, "scheduled_new_reqs", ()) or ():
-            req = getattr(new_req, "req", None)
-            if req is None:
-                continue
-            entries.append(self._noisy_kv_id(req))
-        return entries
-
-    @staticmethod
-    def _reject_duplicate_noisy_kv_sessions(entries: Sequence[tuple[str, bool, bool, bool]]) -> None:
-        """Refuse a batch that schedules more than one request on the same pool key.
-
-        Batch-wide ``reset`` / release runs before Pipeline walks requests in
-        order. Two entries for session ``S`` (e.g. continue then ``reset``)
-        would wipe ``S`` before the earlier request can read its history.
-        Scheduler co-batching does not yet exclude same-session pairs; reject
-        here until that landing exists.
-        """
-        seen: set[str] = set()
-        dupes: set[str] = set()
-        for kv_id, *_ in entries:
-            if not kv_id:
-                continue
-            if kv_id in seen:
-                dupes.add(kv_id)
-            else:
-                seen.add(kv_id)
-        if dupes:
-            raise ValueError(
-                "Noisy KV batch schedules more than one request for the same "
-                f"session id(s) {sorted(dupes)!r}; co-batching the same session "
-                "is unsupported because reset/close run before per-request "
-                "execution. Wait for the prior request to finish."
-            )
-
-    def _prepare_noisy_kv_lifecycles(self, entries: Sequence[tuple[str, bool, bool, bool]]) -> None:
-        """Apply ``reset=True`` before bind — shared by single and batch entries."""
-        for kv_id, _persist, reset, _close in entries:
-            if kv_id and reset:
-                self.release_noisy_kv(kv_id)
-
-    def _finalize_noisy_kv_lifecycles(
-        self,
-        entries: Sequence[tuple[str, bool, bool, bool]],
-        *,
-        fail_closed: bool,
-    ) -> None:
-        """Release pool keys after success or on failure (same rules as ``execute_model``)."""
-        if fail_closed:
-            for kv_id in dict.fromkeys(kv_id for kv_id, *_ in entries if kv_id):
-                self.release_noisy_kv(kv_id)
-            return
-        for kv_id, persist, _reset, close_session in entries:
-            if kv_id and (close_session or not persist):
-                self.release_noisy_kv(kv_id)
+    @contextmanager
+    def _bound_noisy_kv(self, requests: Sequence[OmniDiffusionRequest]) -> Iterator[None]:
+        """Validate the entire wave before resetting any retained session."""
+        policy = self._noisy_kv_policy
+        assert policy is not None and self.kv_cache is not None and self.pipeline is not None
+        bindings = [policy.binding(req) for req in requests]
+        owners = {binding.owner for binding in bindings}
+        if len(owners) != len(bindings):
+            raise ValueError("Noisy KV batch schedules more than one request for the same session")
+        for binding in bindings:
+            if binding.reset:
+                self.release_noisy_kv(binding.owner)
+        try:
+            with self.pipeline.bind_ar_diffusion_noisy_kv(NoisyKVState(self.kv_cache)):
+                yield
+        except Exception:
+            for binding in bindings:
+                self.release_noisy_kv(binding.owner)
+            logger.warning("AR-Diffusion forward failed, released NoisyKV for %s", sorted(owners))
+            raise
+        for binding in bindings:
+            if not binding.persist:
+                self.release_noisy_kv(binding.owner)
 
     def execute_model(
         self,
@@ -793,25 +718,12 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         diffusion_kv_metadata: DiffusionKVMetadata | None = None,
     ) -> DiffusionOutput:
         # KV assembly only. The pipeline's request forward chooses Cell execution.
-        if self._ar_diffusion_noisy_kv_capability is not None:
+        if self._noisy_kv_policy is not None:
             started = time.perf_counter()
-            entries = [self._noisy_kv_id(req)]
-            self._prepare_noisy_kv_lifecycles(entries)
-            try:
-                with self._bound_noisy_kv():
-                    output = super().execute_model(
-                        req, kv_prefetch_job=kv_prefetch_job, diffusion_kv_metadata=diffusion_kv_metadata
-                    )
-            except Exception:
-                self._finalize_noisy_kv_lifecycles(entries, fail_closed=True)
-                logger.warning(
-                    "AR-Diffusion chunk forward failed for kv_id=%s; NoisyKV blocks were released fail-closed",
-                    entries[0][0],
+            with self._bound_noisy_kv([req]):
+                output = super().execute_model(
+                    req, kv_prefetch_job=kv_prefetch_job, diffusion_kv_metadata=diffusion_kv_metadata
                 )
-                raise
-            # Ephemeral requests and explicit close drop the pool key; a
-            # persistent session_id leaves retained history for the outer owner.
-            self._finalize_noisy_kv_lifecycles(entries, fail_closed=False)
             self._perf_e2e_times.append(time.perf_counter() - started)
             return output
         if self.kv_cache is None:
@@ -823,7 +735,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             raise RuntimeError("AR-Diffusion capability missing after KV cache initialization")
 
         try:
-            session_id, extra_args, tick = self._request_session(req)
+            session_id, extra_args, tick = request_session(req)
         except ARDiffusionRequestRejectedError as exc:
             self._kv_rejected = True
             return DiffusionOutput.from_exception(exc)
@@ -868,36 +780,12 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         scheduler_output: DiffusionSchedulerOutput,
         od_config: OmniDiffusionConfig,
     ) -> BatchRunnerOutput:
-        """Bind Noisy KV around the mainline batch entry when the pipeline declared it.
-
-        Paged timeline KV stays single-sequence. Noisy KV uses the same
-        reset / persist / close lifecycle as ``execute_model`` for every
-        scheduled new request, but rejects duplicate session ids in one wave
-        (batch-wide reset must not race earlier same-session history reads).
-        This method does not pick a Cell executor.
-        """
-        if self._ar_diffusion_noisy_kv_capability is not None:
-            # Fail-closed only for this wave's pool keys — never wipe unrelated sessions.
-            entries = self._scheduled_noisy_kv_lifecycles(scheduler_output)
-            # Reject before any batch-wide reset so a later same-session reset
-            # cannot erase history needed by an earlier request in this wave.
-            self._reject_duplicate_noisy_kv_sessions(entries)
-            self._prepare_noisy_kv_lifecycles(entries)
-            try:
-                with self._bound_noisy_kv():
-                    output = super().execute_model_batch(scheduler_output, od_config)
-            except Exception:
-                self._finalize_noisy_kv_lifecycles(entries, fail_closed=True)
-                logger.warning(
-                    "AR-Diffusion chunk batch failed; released NoisyKV for batch kv_ids=%s (other sessions kept)",
-                    list(dict.fromkeys(kv_id for kv_id, *_ in entries if kv_id)),
-                )
-                raise
-            self._finalize_noisy_kv_lifecycles(entries, fail_closed=False)
-            return output
-        raise RuntimeError(
-            "ARDiffusionModelRunner does not support request-batch execution; use request mode with max_num_seqs=1."
-        )
+        if self._noisy_kv_policy is None:
+            raise RuntimeError(
+                "ARDiffusionModelRunner does not support request-batch execution; use request mode with max_num_seqs=1."
+            )
+        with self._bound_noisy_kv([item.req for item in scheduler_output.scheduled_new_reqs]):
+            return super().execute_model_batch(scheduler_output, od_config)
 
     def _step_execution_batch(self, states: Sequence[StepRequestState]) -> ExecutionBatch:
         batch = super()._step_execution_batch(states)

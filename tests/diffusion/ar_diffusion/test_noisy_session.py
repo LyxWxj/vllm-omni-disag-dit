@@ -7,6 +7,7 @@ from __future__ import annotations
 import gc
 import weakref
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -34,6 +35,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
     ARDiffusionNoisyKVSpec,
     NoisyKVState,
 )
+from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import NoisyKVSchedule
 from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -71,11 +73,11 @@ class _OrderRecorder:
         return self._orig_prepare(tasks)
 
 
-def _raise_chunk_base(self, scheduler_output, od_config):
+def _fail_after_allocation(self, scheduler_output, od_config):
     """``execute_model_batch`` stand-in that fails after allocating a peer row."""
     del scheduler_output, od_config
     _seed(self.kv_cache, "session-b")
-    raise ValueError("chunk_base must be non-negative, got -1")
+    raise ValueError("batch forward failed")
 
 
 def _cache(*, history: int = 2) -> ARDiffusionKVCache:
@@ -128,30 +130,17 @@ class _CountingAdapter(CellAdapter):
         return payload["hidden_states"]
 
 
-class _NullCM:
-    def __init__(self, ctx):
-        self.ctx = ctx
-
-    def __enter__(self):
-        return self.ctx
-
-    def __exit__(self, *args):
-        return False
-
-
 def _bare_noisy_runner() -> ARDiffusionModelRunner:
     runner = object.__new__(ARDiffusionModelRunner)
     runner.od_config = SimpleNamespace(max_num_seqs=1, dtype=torch.float32, ar_diffusion_stage_config={})
     runner.device = torch.device("cpu")
-    runner.pipeline = object()
+    runner.pipeline = SimpleNamespace(bind_ar_diffusion_noisy_kv=nullcontext)
     runner.ar_diffusion_kv_config = ARDiffusionKVConfig(enable=True)
-    runner.kv_cache = None
     runner.kv_cache = _cache()
     runner._ar_diffusion_capability = None
-    runner._ar_diffusion_noisy_kv_capability = SimpleNamespace(bind_ar_diffusion_noisy_kv=lambda state: _NullCM(state))
+    runner._noisy_kv_policy = NoisyKVSchedule(lambda req, binding: _schedule())
     runner._ar_diffusion_kv_cache_spec = None
     runner._sessions = OrderedDict()
-    runner._session_capacity = 0
     runner._perf_e2e_times = []
     runner._stepwise_chunk_started = {}
     runner._active_stepwise_request_id = None
@@ -259,7 +248,7 @@ def test_session_continuity_validated_before_reusing_table():
         with pytest.raises(ValueError, match=error):
             state.begin_request("world", plan, chunk_tokens=4)
         assert cache.noisy.policy("world") is previous
-    cache.noisy.release_session("world")
+    cache.cache_manager.release_history("world")
     with pytest.raises(ValueError, match="missing history"):
         state.begin_request("world", plan, chunk_tokens=4)
 
@@ -281,17 +270,9 @@ def test_session_continuation_reuses_one_table_across_long_rollouts():
 
 
 def test_runner_lifecycle_and_batch_isolation(monkeypatch):
-    from vllm_omni.diffusion.models.causvid_wan.pipeline_causvid_wan import CausVidWanPipeline
     from vllm_omni.diffusion.worker import diffusion_model_runner as dmr
 
     _req = _make_request
-    assert CausVidWanPipeline._noisy_request_lifecycle(_req(session_id="world", close_session=True)) == (
-        "world",
-        False,
-        False,
-        True,
-    )
-
     runner = _bare_noisy_runner()
     released: list[str] = []
     monkeypatch.setattr(runner, "release_noisy_kv", lambda kv_id: released.append(kv_id))
@@ -320,12 +301,12 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
     cache = runner.kv_cache
     _seed(cache, "session-a")
 
-    monkeypatch.setattr(dmr.DiffusionModelRunner, "execute_model_batch", _raise_chunk_base)
-    with pytest.raises(ValueError, match="chunk_base"):
+    monkeypatch.setattr(dmr.DiffusionModelRunner, "execute_model_batch", _fail_after_allocation)
+    with pytest.raises(ValueError, match="batch forward failed"):
         runner.execute_model_batch(
             SimpleNamespace(
                 scheduled_new_reqs=[
-                    SimpleNamespace(req=_req("rb", session_id="session-b", chunk_base=-1)),
+                    SimpleNamespace(req=_req("rb", session_id="session-b")),
                     SimpleNamespace(req=_req("rc", session_id="session-c")),
                 ]
             ),
@@ -375,8 +356,6 @@ def test_runner_lifecycle_and_batch_isolation(monkeypatch):
     assert "world" not in cache.cache_manager.sequences
 
     # Same-session co-batch must fail before any reset wipes history for R1.
-    # No stub on ``_prepare_noisy_kv_lifecycles``: if the guard ran after reset,
-    # the pool key and structural binding below would already be gone.
     runner = _bare_noisy_runner()
     cache = runner.kv_cache
     _seed(cache, "world")

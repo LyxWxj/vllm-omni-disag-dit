@@ -51,12 +51,22 @@ Backend-specific staging growth and model-private conditioning remain explicit.
 
 ## Cache ownership
 
-For MoT, the Scheduler owns a `DiffusionKVCacheManager` that reserves
-complete CFG sequences at request admission. For AR-Diffusion and NoisyKV,
-the Scheduler owns a `StreamingKVAllocation` that coordinates one manager
-per physical Worker pool. PP stages can have different geometry and DP
-replicas can execute different requests. All three paths use `reserve_request`
-for new pages and the native policy for block references.
+Each Scheduler owns one `DiffusionKVCacheManager`. MoT reserves complete
+CFG sequences at admission. AR-Diffusion and NoisyKV reserve ordered block
+IDs for one execution. Both paths use `NativeSequenceKVPolicy` for native
+block operations.
+
+Each Scheduler uses one native `KVCacheManager` and one block ID space.
+The smallest managed Worker capacity bounds that space. PP stages can own
+different layer counts and use the same IDs in their local tensors. Ranks
+with matching requests and history share a grant and a history snapshot.
+
+Independent Engine replicas own independent Schedulers. HSDP and distributed
+weight offload can route different requests to ranks of one Engine. The
+Scheduler keeps their ordered history views and can reuse the same ID on
+different devices. An undo can also leave ranks with different retained
+IDs. The Scheduler holds one native reference per ID until the last rank
+releases it.
 
 The Worker's `DiffusionKVModelRunnerBackend` owns the separate contiguous K
 and V backing tensors in `diffusion_kv_backend.block_cache`. The shared
@@ -66,12 +76,11 @@ the same views for local writes, sink copies and transport. Scratch pages and
 private superpage boundaries follow the managed pages in the allocation.
 Staging and cross-attention buffers have their own lifetimes.
 
-DiffusionKVWorkerState keeps Worker-side session histories, active
-operations and integer block tables. It does not allocate physical KV blocks.
-The Scheduler-owned manager tracks block reference counts, eviction and
-physical availability. The Worker consumes the ordered page IDs assigned to a
-dispatch. A page becomes writable after its previous window, segment or ring
-retires. Window compaction shifts table offsets by whole chunks and pages.
+`DiffusionKVWorkerState` binds each owner's ordered block IDs for the
+duration of a dispatch and tracks active sessions. The Scheduler tracks
+physical availability, reference counts and the LRU eviction target.
+Each Worker branch keeps its compact attention table and committed position.
+Window compaction shifts table offsets by whole chunks and pages.
 Runner unload drains active histories before releasing backend storage. A
 failed transport wait leaves the history and tensors available for a cleanup
 retry.
@@ -85,11 +94,11 @@ or Cell ticks.
 1. The Engine collects rank geometry, DP placement and a serializable policy
    once after model initialization. During `schedule()` the policy describes
    each public request, its persistent owner, reusable history and bounded
-   write demand. All physical pools must fit before dispatch.
-2. The Scheduler calls `DiffusionKVCacheManager.reserve_request()` for new
-   pages and keeps one reference to each retained page across dispatches.
-   The Worker checks identity, generation and retained order before installing
-   the resulting tables, including for cached steps.
+   write demand. All requests must fit before dispatch.
+2. `DiffusionKVCacheManager.schedule()` reserves shared block IDs and
+   keeps a reference to each retained page. The Worker checks identity,
+   generation and retained order before binding the tables, including for
+   cached steps.
 3. The Worker reports the pages still referenced by the affected owners
    through the execution reply. A partial-rank failure discards the affected
    request's history on its participating ranks. All ranks confirm retirement
@@ -105,26 +114,24 @@ stage restored rows in those pages and report a `DiffusionKVCommit` with the
 rewind frame. The Scheduler checks every commit and the common frame boundary
 before replacing history in place, preserving session LRU order.
 
-For AR, a normal call reserves the current span per local CFG branch and
-accounts for prefill on admission. Multi-block rollouts include the visible
-sink and window. Segmented rollouts include both retained and pending pages.
-Reset and LRU replacement can reuse the retiring session's pages after the
-Worker releases them. The Worker preserves history across typed admission
-rejections.
+A normal AR call reserves the current span per local CFG branch, including
+prefill on admission. A multi-block rollout receives fresh IDs followed by
+the retained IDs in attention order. The Worker aligns each branch once,
+then indexes by logical position. The sink stays fixed while writes wrap
+through the remaining pages. Reset and LRU replacement can reuse the retiring
+session's IDs after the Worker releases its history.
 
-NoisyKV discovers its rank geometry and serializable Cell planner at startup.
-The Scheduler reserves each ring in `schedule()` and retains its ordered page
-references across requests. Worker confirmations travel with the existing
-execution result, including the asynchronous compute-done envelope.
-`update_from_output()` validates every participating rank before retiring
-temporary references. Successful session cleanup retires persistent references.
+Segmented rollouts reserve the declared retained and pending capacity.
+The Worker packs the actual segment lengths into unused IDs from that grant
+and publishes the slot mappings together. One branch table covers all of
+its segments, including pending writes.
 
-For NoisyKV, the ring and optional clean sink use one table across all
-layers and Planes. Concurrent sessions have separate tables. When ephemeral
-requests outnumber the in-flight limit, they share a reservation sized for
-the largest concurrently admissible rings. The Worker keeps live rings
-disjoint. Attention expands a chunk block into kernel pages and the Cell plan
-determines when a ring entry may be overwritten.
+For NoisyKV the Scheduler uses the Cell planner to reserve an ordered ring
+and optional clean sink per owner. All layers and Planes share those IDs.
+The Cell policy maps chunk and denoise step to block and Plane. Persistent
+sessions keep their rings across calls. For temporary requests the Scheduler
+sizes the rings for the largest concurrent demands. When two requests share
+a ring, the second waits until the first finishes computation and transport.
 
 ## History lifecycle
 
@@ -146,9 +153,10 @@ Failed transfer waits leave storage and pending work intact for cleanup retry.
 
 Clean-history policies retain block tables. Same-Step uses one Plane per denoise step when configured and copies the clean sink into every Plane. A persistent single-chunk bootstrap produces the sink for later requests. Initialization budgets include every Plane.
 
-Service Session lifecycle is reused, not reimplemented here. `kv_request_binding`
-resolves typed ticks before legacy extra arguments, providing the same owner,
-reset/close flags and generation position to Runner and Pipeline.
+The Scheduler and Worker use the same `NoisyKVSchedule` binding. For CausVid,
+`kv_request_binding` reads typed ticks first, then legacy extra arguments, to
+determine the owner, reset/close flags and chunk position. Physis keys each
+rollout by request ID and processes its first chunk outside the Cell plan.
 
 ## Compute plans and batches
 
@@ -179,8 +187,8 @@ Each compatible Wan group now executes one transformer tensor forward per Cell
 tick. Latent embedding, conditioning projection, RoPE, QKV projection, attention
 normalization, block MLP and output projection process the member batch together.
 Each member still owns its own sampler, seed, latent progress, KV view and output
-row. Paged KV reads and writes remain per member because each request owns a
-different physical pool; no cache layout conversion or pool copying is done.
+row. Each member uses its own block table to read and write pages in the
+Worker's shared backing tensors.
 Different activation shapes, schedules or topologies remain serialized, and
 Same-Step and remote stream-decode groups remain serialized where their current
 protocols cannot safely multiplex members. Output order matches input request

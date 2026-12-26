@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -98,32 +96,16 @@ class DiffusionKVBlockCache:
         block_stride = tensor.block_stride // bytes_per_kv_element
         offset = tensor.offset // bytes_per_kv_element
         page_elements = layout.tokens_per_block * layout.num_heads * layout.head_dim
-        page_strides = (
-            layout.tokens_per_block * layout.num_heads * layout.head_dim,
-            layout.num_heads * layout.head_dim,
-            layout.head_dim,
-            1,
-        )
+        page_shape = (layout.num_blocks, layout.tokens_per_block, layout.num_heads, layout.head_dim)
+        page_strides = (block_stride, layout.num_heads * layout.head_dim, layout.head_dim, 1)
         planes: list[list[DiffusionKVBlockStorage]] = [[] for _ in range(layout.num_planes)]
         for layer_index in range(expected_layer_count):
             storage_offset = offset + layer_index * layer_stride
             storage_end = storage_offset + (layout.num_blocks - 1) * block_stride + page_elements
             if storage_end > expected_backing_elements:
                 raise ValueError("KVCacheTensor layer strides exceed the Worker backing tensor")
-            page_shape = (layout.num_blocks, layout.tokens_per_block, layout.num_heads, layout.head_dim)
-            page_view_stride = (block_stride, *page_strides[1:])
-            keys = torch.as_strided(
-                self.key_backing,
-                size=page_shape,
-                stride=page_view_stride,
-                storage_offset=storage_offset,
-            )
-            values = torch.as_strided(
-                self.value_backing,
-                size=page_shape,
-                stride=page_view_stride,
-                storage_offset=storage_offset,
-            )
+            keys = self.key_backing.as_strided(page_shape, page_strides, storage_offset)
+            values = self.value_backing.as_strided(page_shape, page_strides, storage_offset)
             plane = layer_index // layout.num_layers
             planes[plane].append(DiffusionKVBlockStorage(keys, values))
 
@@ -153,7 +135,6 @@ class DiffusionKVBlockBackend:
         kv_cache_config: KVCacheConfig,
         dtype: torch.dtype,
         device: torch.device | None,
-        zero_block_ids: Sequence[int] = (0,),
     ) -> None:
         if self.block_cache is not None:
             raise RuntimeError("Diffusion KV block cache is already initialized")
@@ -169,14 +150,10 @@ class DiffusionKVBlockBackend:
         key_backing = None if device is None else torch.empty(backing_elements, dtype=dtype, device=device)
         value_backing = None if device is None else torch.empty(backing_elements, dtype=dtype, device=device)
         cache = DiffusionKVBlockCache(layout, kv_cache_config, key_backing, value_backing)
-        if device is not None:
-            for plane in cache.planes:
-                for layer in plane:
-                    for block_id in zero_block_ids:
-                        if block_id < 0 or block_id >= layout.num_blocks:
-                            raise ValueError(f"Null KV block ID {block_id} exceeds physical capacity")
-                        layer.keys[block_id].zero_()
-                        layer.values[block_id].zero_()
+        for plane in cache.planes:
+            for layer in plane:
+                layer.keys[0].zero_()
+                layer.values[0].zero_()
         self.block_cache = cache
         self._last_generation = 0
 
@@ -185,10 +162,11 @@ class DiffusionKVBlockBackend:
             raise ValueError("Streaming KV requires a local layer index and initialized storage")
         return self.block_cache.layer_storage(layer, plane)
 
-    def install_block_tables(
-        self, metadata: dict[str, DiffusionKVMetadata], *, num_blocks: int, block_size: int
-    ) -> dict[str, tuple[int, ...]]:
+    def install_block_tables(self, metadata: dict[str, DiffusionKVMetadata]) -> dict[str, tuple[int, ...]]:
         """Validate a complete dispatch before advancing its replay watermark."""
+        if self.block_cache is None:
+            raise RuntimeError("Diffusion KV storage is not initialized")
+        config = self.block_cache.kv_cache_config
         tables = {}
         for rid, item in metadata.items():
             if rid != item.request_id or len(item.sequences) != 1 or len(item.sequences[0].block_ids) != 1:
@@ -197,9 +175,9 @@ class DiffusionKVBlockBackend:
                 raise ValueError("Stale Scheduler KV allocation generation")
             seq = item.sequences[0]
             ids = tuple(seq.block_ids[0])
-            if any(type(i) is not int or not 0 < i < num_blocks for i in ids) or len(set(ids)) != len(ids):
+            if any(type(i) is not int or not 0 < i < config.num_blocks for i in ids) or len(set(ids)) != len(ids):
                 raise ValueError("Invalid Scheduler KV page IDs")
-            if seq.seq_len != len(ids) * block_size:
+            if seq.seq_len != len(ids) * config.kv_cache_groups[0].block_size:
                 raise ValueError("Invalid Scheduler KV table length")
             tables[rid] = ids
         self._last_generation = max(item.allocation_generation for item in metadata.values())

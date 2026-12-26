@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Exact-token storage and transactions through the real vLLM KV allocator."""
+"""Exact-token storage and transactions over paged KV tensors."""
 
 from dataclasses import replace
 from functools import partial
@@ -107,15 +107,12 @@ def test_archive_replacement_is_atomic_and_uses_declared_pool(failure, monkeypat
         if failure != "missing_layer":
             yield rows(9, 199), -rows(9, 199)
 
-    original_allocate = cache.begin_segment
-
-    def allocate(request_id, length):
-        if length == 5:
-            raise RuntimeError("injected allocation failure")
-        return original_allocate(request_id, length)
-
     if failure == "allocation":
-        monkeypatch.setattr(cache, "begin_segment", allocate)
+
+        def exhausted(count):
+            raise RuntimeError("injected allocation failure")
+
+        monkeypatch.setattr(cache.cache_manager, "available_pages", exhausted)
     if failure in ("copy", "missing_layer", "allocation"):
         with pytest.raises(RuntimeError):
             state.stage_replacement((4, 5), layers())
@@ -170,9 +167,9 @@ def test_ragged_pages_match_dense_attention_without_padding(lengths):
     handles = append(state, lengths, offset=2)
     assert free - cache.cache_manager.get_num_free_blocks() == sum((n + 15) // 16 for n in lengths)
     for handle in handles:
-        adapter = state._allocations[handle].adapter
-        assert adapter.num_tokens == handle.num_tokens
-        assert adapter.num_computed_tokens == 0
+        allocation = state._allocations[handle]
+        assert len(allocation.block_ids) == (handle.num_tokens + 15) // 16
+        assert allocation.slots.numel() == handle.num_tokens
     state.prepare_layer_views(4, 2)
     for layer in range(cache.num_layers):
         media, condition = rows(4, 5), rows(2, -3)
@@ -252,24 +249,24 @@ def test_mid_allocation_failure_frees_only_pending_segments(monkeypatch):
     state = make_state(cache).segmented("main")
     old = append(state, (3, 5))
     free = cache.cache_manager.get_num_free_blocks()
-    allocate = cache.allocate_token_slots
-    calls = 0
+    from vllm_omni.experimental.ar_diffusion.kv_cache import segmented
 
-    def fail_second(adapter, count):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
+    original = segmented.compute_slot_mapping
+
+    def fail_second(blocks, positions, size):
+        if len(positions) == 4:
             raise RuntimeError("injected allocator failure")
-        return allocate(adapter, count)
+        return original(blocks, positions, size)
 
-    monkeypatch.setattr(cache, "allocate_token_slots", fail_second)
+    monkeypatch.setattr(segmented, "compute_slot_mapping", fail_second)
     state.prepare_layer_views(7, 0)
     with pytest.raises(RuntimeError, match="injected allocator failure"):
         state.begin_commit((3, 4))
     assert state.handles == old
     assert not state.commit_active
     assert cache.cache_manager.get_num_free_blocks() == free
-    assert len(cache._adapters) == 3  # Canonical branch and its two old segments.
+    assert len(cache.cache_manager.sequences) == 1
+    assert set(state._allocations) == set(old)
 
 
 def test_retention_handles_are_ordered_and_session_local():
@@ -336,7 +333,8 @@ def test_thirteen_windows_exact_sink_recent_and_periodic_modality_reset():
             key, _ = state.assemble(0, rows(0), rows(0), rows(1), rows(1))
             torch.testing.assert_close(key[: state.history_tokens], torch.cat([expected[h] for h in state.handles]))
             assert len(state.handles) <= 5
-            assert len(cache._adapters) <= 6
+            assert len(cache.cache_manager.sequences) == 1
+            assert len(state._allocations) == len(state.handles)
             assert free - cache.cache_manager.get_num_free_blocks() <= SPEC.retained_blocks(cache.block_size)
     owner.close()
     assert cache.cache_manager.get_num_free_blocks() == free
@@ -406,7 +404,7 @@ def test_segment_bounds_and_staging_are_in_admission_budget():
     required_pages = (
         cache.num_local_kv_branches * (cache.session_capacity * SPEC.retained_blocks(16) + SPEC.pending_blocks(16)) + 2
     )
-    assert cache.managed_num_blocks >= required_pages
+    assert cache.num_blocks >= required_pages
     staging_bytes = SPEC.initial_staging_tokens * 2 * cache.num_layers * cache.num_kv_heads * cache.head_size * 4
     assert cache.history_staging_reserved_bytes == staging_bytes
     with pytest.raises(ValueError, match="cannot fit one session"):

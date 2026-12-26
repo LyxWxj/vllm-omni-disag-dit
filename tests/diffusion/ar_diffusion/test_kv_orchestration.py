@@ -206,7 +206,7 @@ def test_rollout_keeps_metadata_bounded(
             kv.commit_chunk(adapter)
         else:
             state.commit_paged_context("main")
-            assert state._committed["main"] == stop
+            assert state.adapter("main").absolute_num_computed_tokens == stop
         sink_end = min(stop, sink_chunks * block_size)
         tail_start = stop if reset_at_boundary else max(sink_end, stop - 3 * block_size)
         expected = torch.cat((torch.arange(sink_end), torch.arange(tail_start, stop))).float()
@@ -249,5 +249,5 @@ def test_compaction_offsets_are_request_local():
     assert set(kv.block_table(first)).isdisjoint(kv.block_table(second))
     kv.end_request(first)
     kv.end_request(second)
-    assert not kv.cache_manager.sequences and not kv.cache_manager._tables
+    assert not kv.cache_manager.sequences
     assert kv.cache_manager.get_num_free_blocks() == free_total

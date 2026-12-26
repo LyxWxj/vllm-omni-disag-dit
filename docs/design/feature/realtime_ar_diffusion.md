@@ -73,7 +73,7 @@ therefore does not require a private entrypoint override.
    prompt through its `prompt_provider`, and invokes `AsyncOmni.generate()`.
 4. `AsyncOmni` allocates its normal unique engine routing ID and submits one
    `OmniDiffusionRequest` through the orchestrator.
-5. `ARDiffusionModelRunner._request_session()` parses the typed tick.
+5. The Scheduler and AR runner use `request_session()` to parse the typed tick.
    `_get_or_create_session()` obtains runner-owned paged KV, and
    `bind_ar_diffusion_state()` exposes it to the pipeline only for the duration
    of `execute_model()`.
@@ -159,13 +159,13 @@ worker session.
 
 ## KV ownership and capacity
 
-The Scheduler owns `DiffusionKVCacheManager` and reserves the physical page
-IDs for each execution. The Worker's `diffusion_kv_backend` holds the KV
-tensors. `ARDiffusionKVCache` provides views over these tensors and uses
-`DiffusionKVWorkerState` to track session history, sequence tables and LRU
-order. The runner calls `finish_request(session_id)` at a successful request
-or emitted-chunk boundary and `release_history(session_id)` on close, reset
-or eviction. Model hooks run through the runner's release callback.
+The Scheduler's `DiffusionKVCacheManager` reserves ordered block IDs and
+selects the session to evict when capacity is full. The Worker's
+`diffusion_kv_backend` holds the KV tensors. `DiffusionKVWorkerState` binds
+the IDs for each invocation. `ARDiffusionKVCache` maps branch positions to
+slots in the granted pages and exposes layer views. The runner calls
+`finish_request(session_id)` at a successful request or emitted-chunk
+boundary and `release_history(session_id)` on close, reset or eviction.
 
 `NoisyKVAdapter` maps Cells to rings and Planes and handles transport.
 A failed transport wait preserves the owner's registration and storage for
@@ -234,8 +234,8 @@ session-affine routing so every tick, reset, and close reaches the worker that
 owns the session. Random or round-robin routing is not correct.
 
 Multiple resident sessions may share one runner. Capacity selection accounts
-for all persistent pools, and the runner performs LRU eviction through the same
-model lifecycle hook used by explicit close.
+for all persistent pools. At admission the runner releases the Scheduler's
+LRU victim through the same model lifecycle hook used by explicit close.
 
 ## Model boundary
 

@@ -4,14 +4,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from vllm_omni.diffusion.diffusion_kv.streaming import DiffusionKVRequirement
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionRequestRejectedError
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVPolicy
-from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
+from vllm_omni.experimental.ar_diffusion.request_binding import KVRequestBinding, kv_request_binding
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 
 if TYPE_CHECKING:
@@ -22,23 +22,20 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
 
 
-class CellPlanner(Protocol):
-    def resolve(
-        self, req: OmniDiffusionRequest, chunk_base: int, same_step_session: bool
-    ) -> tuple[CellSchedule, dict, int]: ...
-
-
 @dataclass(frozen=True)
 class NoisyKVSchedule:
-    planner: CellPlanner
+    """Serializable model policy shared by Scheduler admission and Worker binding."""
+
+    schedule: Callable[[OmniDiffusionRequest, KVRequestBinding], CellSchedule]
+    binding: Callable[[OmniDiffusionRequest], KVRequestBinding] = kv_request_binding
 
     def requirements(
         self, output: DiffusionSchedulerOutput, history: OrderedDict[str, tuple[int, ...]]
     ) -> list[DiffusionKVRequirement]:
         targets = []
         for item in output.scheduled_new_reqs:
-            binding = kv_request_binding(item.req)
-            schedule, _, _ = self.planner.resolve(item.req, binding.chunk_base, binding.persist)
+            binding = self.binding(item.req)
+            schedule = self.schedule(item.req, binding)
             table = history.get(binding.owner, ())
             count = len(table) if table and not binding.reset else NoisyKVPolicy.required_blocks(schedule)
             targets.append(

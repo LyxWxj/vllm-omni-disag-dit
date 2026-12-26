@@ -12,12 +12,10 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from vllm_omni.errors import OmniClientError
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import CellSchedule
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVState
-    from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import CellPlanner
+    from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import NoisyKVSchedule
     from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
-    from vllm_omni.experimental.ar_diffusion.request_binding import KVRequestBinding
 
 AR_DIFFUSION_REQUEST_REJECTED_ERROR_TYPE = "ARDiffusionRequestRejectedError"
 
@@ -300,24 +298,12 @@ class SupportsARDiffusionWarmup(Protocol):
 
 
 @runtime_checkable
-class SupportsNoisyKVSchedule(Protocol):
-    """Describe the exact Cell schedule before the pipeline admits a request."""
-
-    def ar_diffusion_kv_planner(self) -> CellPlanner: ...
-
-    def ar_diffusion_kv_schedule(self, req: OmniDiffusionRequest) -> tuple[KVRequestBinding, CellSchedule]: ...
-
-
-@runtime_checkable
 class SupportsARDiffusionNoisyKV(Protocol):
-    """Noisy KV declaration and bind. Independent of how a request is advanced.
+    """Declare Worker geometry, Scheduler policy and per-invocation binding."""
 
-    Mirrors :class:`SupportsARDiffusionPipeline`: the pipeline declares the
-    pool, and the runner initializes it, binds it for one mainline request
-    invocation, and releases it. Cell planning and ``run_cell_pipeline`` are
-    not part of this contract. Presence of the pool does not select an
-    execution algorithm.
-    """
+    def ar_diffusion_kv_planner(self) -> NoisyKVSchedule:
+        """Return a serializable policy for request ownership and Cell scheduling."""
+        ...
 
     def ar_diffusion_noisy_kv_spec(self) -> ARDiffusionNoisyKVSpec:
         """Return immutable Noisy KV geometry for this worker."""

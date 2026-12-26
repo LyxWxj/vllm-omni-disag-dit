@@ -489,7 +489,7 @@ def test_paged_context_allocates_lazily_and_commits_after_forward():
 
     st.commit_paged_context(POS)
     assert st.adapter(POS).completed_chunks == 1
-    assert st._committed[POS] == BLOCK
+    assert st.adapter(POS).absolute_num_computed_tokens == BLOCK
 
 
 @pytest.mark.cpu
@@ -504,7 +504,7 @@ def test_scratch_video_and_action_blocks_do_not_commit():
     assert ctx.action_scratch_block_ids == kv.scratch_block_ids(POS, 2, 1)
     st.commit_paged_context(POS)
     assert st.adapter(POS).completed_chunks == 0
-    assert st._committed[POS] == 0
+    assert st.adapter(POS).absolute_num_computed_tokens == 0
 
 
 @pytest.mark.cpu
@@ -1409,7 +1409,7 @@ def test_reading_the_window_touches_only_the_blocks_it_can_keep(monkeypatch):
         adapter = st.adapter(POS)
         counted = _CountedBlockIds(kv.block_table(adapter))
         with monkeypatch.context() as patch:
-            patch.setitem(kv.cache_manager._tables, adapter.request_id, counted)
+            patch.setattr(adapter, "block_ids", counted)
             ctx.build_block_table(action_len=0, query_len=RAGGED_CHUNK, device=device)
         reads.append(counted.reads)
         table_lengths.append(len(kv.block_table(st.adapter(POS))))

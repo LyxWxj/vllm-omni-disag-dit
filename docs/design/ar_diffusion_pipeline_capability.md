@@ -65,7 +65,8 @@ count to reserve pages before dispatch. `prefill_frames` accounts for an
 initial write such as ABot's source frame. `multi_block_rollout` lets a
 request turn the window repeatedly within one reservation. Segmented
 pipelines declare retained and pending bounds. NoisyKV pipelines provide
-`ar_diffusion_kv_schedule()` to describe the Cell schedule before admission.
+`ar_diffusion_kv_planner()` to describe the owner and Cell schedule before
+admission. The Scheduler receives the serializable policy at initialization.
 See the [Scheduler reservations](feature/ar_diffusion_kv_backends.md#scheduler-reservations).
 
 The implementation may retain multiple sessions per model instance. It selects

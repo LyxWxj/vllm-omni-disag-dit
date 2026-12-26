@@ -73,26 +73,23 @@ def _manager(
 def test_manager_dispatches_allocation_to_policy_members(mocker):
     manager = _manager(8)
     sequence = _request("sequence", 0)
-    manager.register_sequence(sequence)
     policy = manager._allocation_policy
     allocate = mocker.spy(policy, "allocate")
     block_ids = mocker.spy(policy, "block_ids")
-    retain_blocks = mocker.spy(policy, "retain_blocks")
-    release_blocks = mocker.spy(policy, "release_blocks")
     release = mocker.spy(policy, "release")
-    assert manager.allocate(sequence, BLOCK_SIZE)
-    allocate.assert_called_once_with(manager.native_manager, sequence, BLOCK_SIZE, prefix=None)
-    (pages,) = manager.block_ids(sequence)
-    assert (pages,) == manager.native_manager.get_block_ids(sequence.request_id)
-    block_ids.assert_called_once_with(manager.native_manager, sequence)
-    block = manager.native_manager.block_pool.blocks[pages[0]]
-    manager.retain_blocks(pages)
-    retain_blocks.assert_called_once_with(manager.native_manager, [block])
-    manager.release(sequence)
-    release.assert_called_once_with(manager.native_manager, sequence)
+    native = manager.native_manager
+    metadata = manager.reserve_request("sequence", (sequence,))
+    assert metadata is not None
+    allocate.assert_called_once_with(native, sequence, mocker.ANY, 0)
+    (pages,) = metadata.sequences[0].block_ids
+    assert (pages,) == native.get_block_ids(sequence.request_id)
+    block_ids.assert_called_once_with(native, sequence)
+    block = native.block_pool.blocks[pages[0]]
+    policy.retain_blocks(native, [block])
+    manager.free_request("sequence")
+    release.assert_called_once_with(native, sequence)
     assert block.ref_cnt == 1
-    manager.release_blocks(pages)
-    release_blocks.assert_called_once_with(manager.native_manager, [block])
+    policy.release_blocks(native, [block])
     assert block.ref_cnt == 0
     manager.close()
 
@@ -177,7 +174,7 @@ def test_block_layout_validates_plane_and_page_bounds():
             layout.attention_pages(0, size, tokens)
 
 
-def test_native_request_cannot_collide_with_a_registered_streaming_sequence():
+def test_native_request_cannot_collide_with_a_registered_sequence():
     manager = _manager(8)
     sequence = _request("world", 0)
     manager.register_sequence(sequence)
@@ -192,20 +189,15 @@ def test_native_request_cannot_collide_with_a_registered_streaming_sequence():
     assert not manager.sequences
 
 
-def test_streaming_sequence_rejects_stale_adapter_after_id_reuse():
+def test_sequence_rejects_stale_release_after_id_reuse():
     manager = _manager(8)
     old = _request("world", 0)
-    manager.register_sequence(old)
-    assert manager.allocate(old, 4)
-    manager.release(old)
+    assert manager.reserve_request("world", (old,)) is not None
+    manager.free_request("world")
     current = _request("world", 0)
-    manager.register_sequence(current)
-    assert manager.allocate(current, 4)
-    blocks = manager.block_ids(current)
-    with pytest.raises(RuntimeError, match="matching active adapter"):
-        manager.allocate(old, 4)
-    with pytest.raises(RuntimeError, match="matching active adapter"):
-        manager.block_ids(old)
+    metadata = manager.reserve_request("world", (current,))
+    assert metadata is not None
+    blocks = metadata.sequences[0].block_ids
     with pytest.raises(RuntimeError, match="matching active adapter"):
         manager.release(old)
     assert manager.native_manager.get_block_ids(current.request_id) == blocks
@@ -422,7 +414,7 @@ def test_reallocated_request_gets_a_new_allocation_generation() -> None:
 def test_cfg_allocation_exception_rolls_back(monkeypatch, operation) -> None:
     manager = _manager(8)
     free_before = manager.native_manager.block_pool.get_num_free_blocks()
-    original = getattr(manager, operation)
+    original = getattr(manager._allocation_policy, operation)
     num_calls = 0
 
     def fail_second_allocation(*args, **kwargs):
@@ -432,7 +424,7 @@ def test_cfg_allocation_exception_rolls_back(monkeypatch, operation) -> None:
             raise RuntimeError("injected allocation failure")
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(manager, operation, fail_second_allocation)
+    monkeypatch.setattr(manager._allocation_policy, operation, fail_second_allocation)
 
     with pytest.raises(RuntimeError, match="injected allocation failure"):
         manager.reserve_request(

@@ -27,6 +27,7 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionRequestRejectedError,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache import ARDiffusionKVConfig
+from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import request_session
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
@@ -205,11 +206,10 @@ def make_runner(
     )
     runner.od_config.ar_diffusion_kv_config = runner.ar_diffusion_kv_config
     runner.kv_cache = None
+    runner._noisy_kv_policy = None
     runner._ar_diffusion_capability = None
-    runner._ar_diffusion_noisy_kv_capability = None
     runner._ar_diffusion_kv_cache_spec = None
     runner._sessions = OrderedDict()
-    runner._session_capacity = 0
     runner._perf_e2e_times = []
     runner._stepwise_chunk_started = {}
     runner._active_stepwise_request_id = None
@@ -258,7 +258,7 @@ def test_runner_uses_typed_tick_as_authoritative_session_contract():
         sampling_params=SimpleNamespace(extra_args=tick.to_extra_args()),
     )
 
-    session_id, extra_args, parsed = ARDiffusionModelRunner._request_session(req)
+    session_id, extra_args, parsed = request_session(req)
 
     assert session_id == "world-7"
     assert extra_args == tick.to_extra_args()
@@ -276,7 +276,7 @@ def test_runner_keeps_engine_request_id_separate_from_tick_correlation_id():
         sampling_params=SimpleNamespace(extra_args=tick.to_extra_args()),
     )
 
-    session_id, _, parsed = ARDiffusionModelRunner._request_session(req)
+    session_id, _, parsed = request_session(req)
 
     assert session_id == "world-7"
     assert req.request_id == "engine-request-uuid"
@@ -377,7 +377,6 @@ def test_lru_eviction_releases_blocks_and_notifies_pipeline():
     runner = make_runner(pipeline)
     kv = runner.kv_cache
     assert kv is not None
-    assert runner._session_capacity == 2
     assert kv.session_capacity == 2
     free_total = kv.cache_manager.get_num_free_blocks()
     old = commit_one_frame(runner, "old", "main")
@@ -414,7 +413,6 @@ def test_budget_reduced_capacity_drives_runner_lru():
     assert kv is not None
     assert kv.requested_session_capacity == 2
     assert kv.session_capacity == 1
-    assert runner._session_capacity == 1
 
     runner._get_or_create_session("old")
     runner._get_or_create_session("new")
@@ -439,7 +437,6 @@ def test_dreamzero_like_requested_capacity_is_capped_by_budget():
     assert kv is not None
     assert kv.requested_session_capacity == 64
     assert kv.session_capacity == 2
-    assert runner._session_capacity == 2
     assert kv.cross_attention_reserved_bytes == 2 * page_bytes
 
 
@@ -469,7 +466,7 @@ def test_forward_exception_releases_pending_allocation_and_model_state(monkeypat
     assert pipeline.bound_state is None
     assert pipeline.closes == ["broken"]
     assert not runner._sessions
-    assert not kv._adapters
+    assert not kv.cache_manager.sequences
     assert kv.cache_manager.get_num_free_blocks() == free_total
 
 
@@ -523,7 +520,7 @@ def test_error_output_releases_only_failed_session(monkeypatch, status_code):
     torch.testing.assert_close(actual_text, text_key)
     assert kv.cache_manager.get_num_free_blocks() == free_with_healthy
     runner.close_session("healthy")
-    assert not kv._adapters and not kv._cross_sessions
+    assert not kv.cache_manager.sequences and not kv._cross_sessions
     assert kv.cache_manager.get_num_free_blocks() == free_total
 
 
@@ -635,7 +632,7 @@ def test_decode_failure_after_kv_commit_releases_session(monkeypatch):
     def decode_failure(self, req, kv_prefetch_job=None, diffusion_kv_metadata=None):
         state = commit_one_block(runner, "broken", "main")
         assert state is pipeline.bound_state
-        assert state._committed["main"] > 0
+        assert state.adapter("main").absolute_num_computed_tokens > 0
         raise RuntimeError("VAE decode failed")
 
     monkeypatch.setattr(DiffusionModelRunner, "execute_model", decode_failure)
@@ -649,7 +646,7 @@ def test_decode_failure_after_kv_commit_releases_session(monkeypatch):
 
     assert pipeline.closes == ["broken"]
     assert not runner._sessions
-    assert not kv._adapters
+    assert not kv.cache_manager.sequences
     assert kv.cache_manager.get_num_free_blocks() == free_total
 
 
@@ -688,7 +685,7 @@ def test_synchronize_exception_uses_forward_cleanup_path(monkeypatch):
     assert pipeline.bound_state is None
     assert pipeline.closes == ["broken"]
     assert not runner._sessions
-    assert not kv._adapters
+    assert not kv.cache_manager.sequences
     assert not runner._perf_e2e_times
     assert kv.cache_manager.get_num_free_blocks() == free_total
 
@@ -885,7 +882,7 @@ def test_execute_stepwise_decode_error_after_kv_commit_releases_session(monkeypa
     def decode_error(self, scheduler_output):
         state = commit_one_block(runner, "req-1", "main")
         assert state is pipeline.bound_state
-        assert state._committed["main"] > 0
+        assert state.adapter("main").absolute_num_computed_tokens > 0
         return BatchRunnerOutput.from_list(
             [
                 RunnerOutput(
@@ -902,7 +899,7 @@ def test_execute_stepwise_decode_error_after_kv_commit_releases_session(monkeypa
     assert output.get_request_output("req-1").result.error == "VAE decode failed"
     assert pipeline.closes == ["req-1"]
     assert not runner._sessions
-    assert not kv._adapters
+    assert not kv.cache_manager.sequences
     assert kv.cache_manager.get_num_free_blocks() == free_total
 
 
@@ -962,7 +959,7 @@ def test_worker_release_held_request_closes_segmented_kv_without_another_wave():
     assert runner.input_batch is None
     assert not worker._step_lora_state
     assert pipeline.closes == ["held"]
-    assert not cache._adapters
+    assert not cache.cache_manager.sequences
     assert cache.cache_manager.get_num_free_blocks() == free
 
 
@@ -973,16 +970,15 @@ def test_runner_routes_session_and_sequence_lifecycle_through_worker_state(monke
     assert isinstance(manager, DiffusionKVWorkerState)
     assert runner.kv_cache.cache_manager is manager
     assert runner._sessions is manager.histories
-    assert runner.kv_cache._adapters is manager.sequences
     free = manager.get_num_free_blocks()
     allocations = []
-    allocate = manager.allocate
+    allocate = runner.kv_cache.allocate_token_slots
 
     def record_allocation(sequence, num_tokens):
         allocations.append((sequence.request_id, num_tokens))
         return allocate(sequence, num_tokens)
 
-    monkeypatch.setattr(manager, "allocate", record_allocation)
+    monkeypatch.setattr(runner.kv_cache, "allocate_token_slots", record_allocation)
     state = commit_one_frame(runner, "world", POS)
     commit_one_frame(runner, "world", NEG)
     assert allocations == [("ar::world::positive", BLOCK), ("ar::world::negative", BLOCK)]
@@ -1230,7 +1226,7 @@ def test_eager_load_warmup_failure_releases_kv_and_keeps_model_loaded(monkeypatc
     assert not runner._perf_e2e_times
     kv = runner.kv_cache
     assert kv is not None
-    assert not kv._adapters
+    assert not kv.cache_manager.sequences
     assert kv.cache_manager.get_num_free_blocks() == initial_free[0]
 
 

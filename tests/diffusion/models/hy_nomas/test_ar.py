@@ -860,8 +860,7 @@ def test_scheduled_undo_restores_archived_rows_into_granted_pages(undo_runner):
 
     runner = undo_runner
     engine = _engine(runner, step=False, explicit=True)
-    allocation = engine.scheduler.streaming_kv
-    pool = allocation.pools[0]
+    allocation = engine.scheduler.kv_cache_manager
 
     def generate(index):
         tick = batch(index=index)
@@ -878,15 +877,15 @@ def test_scheduled_undo_restores_archived_rows_into_granted_pages(undo_runner):
     generate(0)
     generate(1)
     expected = generate(2)
-    before = pool.history["s"]
+    before = allocation._histories[0]["s"]
     method = "undo_last_ar_diffusion_segment"
     assert engine._execute_rpc(method, None, ("s", 1), {}, None) == [{"frame_start": None}]
-    assert pool.history["s"] == before
+    assert allocation._histories[0]["s"] == before
     _assert_released(engine.scheduler)
     (result,) = engine._execute_rpc(method, None, ("s", 2), {}, None)
     assert result["frame_start"] is not None and "kv_commit" not in result
-    assert set(pool.history["s"]) - set(before)
-    assert pool.history["s"] == runner.retained_kv("s")
+    assert set(allocation._histories[0]["s"]) - set(before)
+    assert allocation._histories[0]["s"] == runner.retained_kv("s")
     _assert_released(engine.scheduler)
     np.testing.assert_array_equal(generate(2), expected)
     engine.scheduler.close()

@@ -3,6 +3,7 @@
 
 from collections.abc import Sequence
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import torch
@@ -17,6 +18,8 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     build_cell_plan,
 )
 from vllm_omni.diffusion.models.causvid_wan.wan_cell import WanCell
+from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import NoisyKVSchedule
 from vllm_omni.experimental.ar_diffusion.request_binding import KVRequestBinding
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -113,17 +116,27 @@ def validate_physis_request(
         raise ValueError("Physis uses its trained four-step timestep and sigma schedule")
 
 
-def physis_kv_schedule(self, req):
-    """Physis enqueues an ephemeral request and handles the sink outside the plan."""
-    binding = KVRequestBinding(str(req.request_id), False, False, False, 0)
-    chunks = int((req.sampling_params.extra_args or {}).get("num_chunks", self.default_chunks))
-    return binding, _physis_schedule(
-        chunks=chunks,
+def _physis_binding(req: OmniDiffusionRequest) -> KVRequestBinding:
+    # Physis enqueues each rollout by request ID and owns its first chunk separately.
+    return KVRequestBinding(str(req.request_id), False, False, False, 0)
+
+
+def _request_schedule(default: CellSchedule, req: OmniDiffusionRequest, binding: KVRequestBinding) -> CellSchedule:
+    extra = req.sampling_params.extra_args or {}
+    if "num_chunks" in extra:
+        return replace(default, chunks=int(extra["num_chunks"]) - 1)
+    return default
+
+
+def physis_kv_planner(self) -> NoisyKVSchedule:
+    default = _physis_schedule(
+        chunks=self.default_chunks,
         step_replicas=self.step_replicas,
         layer_groups=self.layer_groups,
         blocks=self.transformer.num_layers,
         blocks_per_rank=self.transformer.local_num_layers,
     )
+    return NoisyKVSchedule(partial(_request_schedule, default), _physis_binding)
 
 
 def _physis_schedule(

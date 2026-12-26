@@ -141,8 +141,8 @@ class StepScheduler(BaseScheduler):
         return True
 
     def update_from_output(self, sched_output: DiffusionSchedulerOutput, output: BaseRunnerOutput) -> set[str]:
-        if self.streaming_kv is not None:
-            self.streaming_kv.update(sched_output, output)
+        if self.kv_cache_manager is not None:
+            self.kv_cache_manager.update(sched_output, output)
         scheduled_request_ids = sched_output.scheduled_request_ids
         if not scheduled_request_ids and not sched_output.finished_req_ids:
             return set()

@@ -103,13 +103,6 @@ def pool_write_chunk(
     v_pool[slot_mapping] = new_v[0]
 
 
-def _drop_batch(t: torch.Tensor) -> torch.Tensor:
-    """``(1, L, n_heads, head_dim)`` -> ``(L, n_heads, head_dim)``; pass 3-D through."""
-    if t.dim() == 4 and t.shape[0] == 1:
-        return t[0]
-    return t
-
-
 # ── Chunk-window eviction (spec + manager) ──────────────────────────────────
 
 
@@ -191,6 +184,25 @@ class ChunkWindowManager(SlidingWindowManager):
             self._remove_blocks_in_range(request_id, start, end)
 
 
+def window_write_blocks(
+    spec: ChunkWindowSpec, pages: tuple[int, ...], branches: int, branch: int, start: int, count: int
+) -> tuple[int, ...]:
+    """Index a branch's ordered grant by logical page, wrapping only the non-sink suffix."""
+    width, remainder = divmod(len(pages), branches)
+    if remainder or start < 0 or count > width:
+        raise RuntimeError("Scheduler KV reservation exhausted or misaligned")
+    base = branch * width
+    if start + count <= width:
+        return pages[base + start : base + start + count]
+    sink = spec.sink_blocks
+    ring = width - sink
+    if width < spec.visible_blocks + count:
+        raise RuntimeError("Scheduler KV reservation exhausted")
+    offset = (start - sink) % ring
+    tail = pages[base + sink + offset : base + min(width, sink + offset + count)]
+    return tail + pages[base + sink : base + sink + count - len(tail)]
+
+
 def chunk_eviction_range(spec: ChunkWindowSpec, computed: int) -> tuple[int, int]:
     """Protect straddling sink pages and retire only complete skipped pages."""
     skipped = chunk_window_skipped_tokens(
@@ -201,12 +213,12 @@ def chunk_eviction_range(spec: ChunkWindowSpec, computed: int) -> tuple[int, int
         reset_at_boundary=spec.reset_at_boundary,
     )
     sink = spec.sink_chunks * spec.chunk_size
-    return -(-sink // spec.block_size), (sink + skipped) // spec.block_size
+    return spec.sink_blocks, (sink + skipped) // spec.block_size
 
 
 def compact_block_table(spec: ChunkWindowSpec, table: list[int]) -> int:
     """Drop a null gap in whole chunks AND blocks, preserving model positions."""
-    start = -(-(spec.sink_chunks * spec.chunk_size) // spec.block_size)
+    start = spec.sink_blocks
     end = start
     while end < len(table) and table[end] == 0:
         end += 1
@@ -226,6 +238,19 @@ class ChunkWindowSpec(AttentionSpec):
     window_chunks: int
     sink_chunks: int = 0
     reset_at_boundary: bool = False
+
+    @property
+    def sink_blocks(self) -> int:
+        return -(-(self.sink_chunks * self.chunk_size) // self.block_size)
+
+    @property
+    def visible_blocks(self) -> int:
+        return visible_window_blocks(
+            chunk_size=self.chunk_size,
+            block_size=self.block_size,
+            sink_tokens=self.sink_chunks * self.chunk_size,
+            window_tokens=self.sliding_window,
+        )
 
     def __post_init__(self):
         super().__post_init__()

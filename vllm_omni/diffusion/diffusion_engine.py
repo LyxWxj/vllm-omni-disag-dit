@@ -1294,7 +1294,9 @@ class DiffusionEngine:
         undo = method == "undo_last_ar_diffusion_segment"
         allocation = None
         if undo or method in ("close_ar_diffusion_session", "reset_ar_diffusion_session"):
-            allocation = self.scheduler.streaming_kv
+            manager = self.scheduler.kv_cache_manager
+            if manager is not None and manager.is_streaming:
+                allocation = manager
         if allocation is not None:
             if unique_reply_rank is not None and (self.od_config.num_gpus or 1) > 1:
                 raise ValueError("Streaming KV session operations require all Worker ranks")
@@ -1309,7 +1311,7 @@ class DiffusionEngine:
         if undo:
             allocation.undo(owner, result if isinstance(result, list) else [result])
         elif result is None or result is True or (isinstance(result, list) and all(v is True for v in result)):
-            allocation.release(owner)
+            allocation.release_history(owner)
         return result
 
     def _fail_pending_rpcs(self, exc: BaseException) -> None:
@@ -2590,7 +2592,7 @@ class DiffusionEngine:
             # Abort processing is serialized with execution. There may never be
             # another scheduler wave to deliver finished_req_ids to the runner.
             self.executor.collective_rpc("release_step_requests", args=(request_ids,))
-            allocation = getattr(self.scheduler, "streaming_kv", None)
+            allocation = getattr(self.scheduler, "kv_cache_manager", None)
             if allocation is not None:
                 for rid in request_ids:
                     allocation.cancel(rid)

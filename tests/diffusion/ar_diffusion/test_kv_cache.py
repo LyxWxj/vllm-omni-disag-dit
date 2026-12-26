@@ -442,7 +442,7 @@ def test_capacity_two_retains_both_windows_and_allocates_next_block():
     kv = _make_tiny_capacity_kv(requested_capacity=2, available_bytes=192)
     assert kv.requested_session_capacity == 2
     assert kv.session_capacity == 2
-    assert kv.managed_num_blocks == 17
+    assert kv.num_blocks == 17
 
     adapters = [kv.begin_request(session_id) for session_id in ("first", "second")]
     for adapter in adapters:
@@ -593,13 +593,12 @@ def test_pool_floor_is_branch_aware():
     assert storage.keys.untyped_storage().data_ptr() == flat_keys.untyped_storage().data_ptr()
     assert storage.values.untyped_storage().data_ptr() == flat_values.untyped_storage().data_ptr()
 
-    assert one.managed_num_blocks == 1 * (9 + 2) + 2  # 13
-    assert two.managed_num_blocks == 2 * (9 + 2) + 2  # 24
+    assert one.num_blocks == 1 * (9 + 2) + 2  # 13
+    assert two.num_blocks == 2 * (9 + 2) + 2  # 24
     assert one.scratch_num_blocks == one.scratch_blocks_per_kv_branch
     assert two.scratch_num_blocks == 2 * two.scratch_blocks_per_kv_branch
     assert one.scratch_blocks_per_kv_branch == 2
     assert one.num_blocks_total == 13 + one.scratch_blocks_per_kv_branch
-    assert one.kv_cache_config.num_blocks == one.managed_num_blocks
     assert one.kv_cache_config.kv_cache_tensors[0].size == one.blocks.layout.nbytes(torch.float32.itemsize)
     assert one.kv_cache_config.kv_cache_tensors[0].layers == ["ar_diffusion.plane.0.layer.0"]
 
@@ -625,7 +624,7 @@ def test_scratch_video_span_is_independent_of_managed_inflight_span(monkeypatch)
 
     assert kv.frames_per_block == 1
     assert kv.max_scratch_frames_per_branch == 4
-    assert kv.managed_num_blocks == 12  # nine window + one managed in-flight + two sentinels
+    assert kv.num_blocks == 12  # nine window + one managed in-flight + two sentinels
     assert kv.scratch_blocks_per_kv_branch == 6  # four current-video + two auxiliary
 
 
