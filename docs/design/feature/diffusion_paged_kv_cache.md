@@ -134,6 +134,13 @@ describes the reservation metadata.
 4. **Release:** completion, cancellation, errors, and reinitialization release
    Scheduler blocks and clear Worker rows.
 
+Admission counts each distinct prefix hit once across CFG branches and
+pins those hits while reserving the suffixes. If a branch cannot fit,
+the manager rolls back all rows. The Scheduler rechecks eligibility before
+registering connector destinations, so it can release a deferred request's
+pages immediately. Once registration starts, the Scheduler holds the pages
+until the connector confirms completion or rollback, or the Workers shut down.
+
 Dense requests do not install paged metadata. Paged requests reject legacy
 dense KV payloads or stale/incomplete native metadata instead of silently
 falling back to dense execution.

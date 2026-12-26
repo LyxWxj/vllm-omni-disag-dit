@@ -117,7 +117,6 @@ def validate_physis_request(
 
 
 def _physis_binding(req: OmniDiffusionRequest) -> KVRequestBinding:
-    # Physis enqueues each rollout by request ID and owns its first chunk separately.
     return KVRequestBinding(str(req.request_id), False, False, False, 0)
 
 

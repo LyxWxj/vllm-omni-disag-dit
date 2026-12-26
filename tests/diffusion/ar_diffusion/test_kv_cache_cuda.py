@@ -195,9 +195,6 @@ def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
         expected = torch.stack([args[0] * 2 for _ in key_flats])
         assert torch.equal(result, expected)
 
-        # Exercise the same config-derived views through an explicit graph
-        # capture and replay. Mutating current K/V between replays must update
-        # every layer view without replacing or cloning either backing pool.
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             graph_result = compiled(*args)

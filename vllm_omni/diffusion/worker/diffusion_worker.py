@@ -1054,8 +1054,6 @@ class DiffusionWorker:
             if not bound:
                 raise
         finally:
-            # The runner can serialize a model error into its normal result.
-            # Preserve typed admission rejections and successful batch siblings.
             local_failed = (
                 set(ids)
                 if dispatch.failure
@@ -1075,8 +1073,7 @@ class DiffusionWorker:
                         continue
                 dispatch.failure = error
             if failed:
-                # Every rank enters cleanup, including ranks whose transport wait
-                # failed. A lost confirmation keeps its pages occupied.
+
                 def retire():
                     if affected and bound:
                         runner.discard_execution_kv(
@@ -1674,7 +1671,6 @@ class DiffusionWorker:
         """Batch forward: LoRA activate once, delegate to model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
         with self._bind_scheduled_kv(scheduler_output) as dispatch:
-            # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
             if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
                 sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
                 try:
@@ -1714,7 +1710,6 @@ class DiffusionWorker:
                 with ctx, tune_ctx:
                     output = dispatch.output = self.model_runner.execute_stepwise(scheduler_output)
             except Exception:
-                # The engine terminates every scheduled request when execution raises.
                 for request_id in scheduler_output.scheduled_request_ids:
                     self._step_lora_state.pop(request_id, None)
                 self._finish_flashinfer_tuning(list(scheduler_output.scheduled_request_ids), completed=False)

@@ -85,7 +85,6 @@ class ARKVSchedule(StreamingKVPolicy):
                 try:
                     owner, extra, tick = request_session(req)
                 except ARDiffusionRequestRejectedError:
-                    # Preserve the runner's typed client error without evicting a session.
                     return [DiffusionKVRequirement(rid, rid, 0)]
                 reset = tick.reset if tick is not None else bool(extra.get("reset"))
         victim = None

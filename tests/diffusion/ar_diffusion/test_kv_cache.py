@@ -157,7 +157,6 @@ def test_paged_pool_layout_exposes_flat_slot_views():
     assert torch.count_nonzero(storage.keys[0]) == 0
     assert torch.count_nonzero(storage.values[0]) == 0
 
-    # Slot writes must be visible in the block views consumed by attention.
     flat_keys[BLOCK + 3].fill_(7)
     flat_values[2 * BLOCK + 5].fill_(11)
     assert torch.all(storage.keys[1, 3] == 7)
@@ -216,7 +215,6 @@ def test_key_and_value_caches_do_not_share_storage():
         assert layer0.untyped_storage().data_ptr() == layer1.untyped_storage().data_ptr()
         assert layer1.storage_offset() == layer0.storage_offset() + layer0.numel()
 
-    # A slot write must affect only the selected layer and pool.
     first.keys.zero_()
     second.values.zero_()
     cache.blocks.value_pools[0].fill_(5)
@@ -593,8 +591,8 @@ def test_pool_floor_is_branch_aware():
     assert storage.keys.untyped_storage().data_ptr() == flat_keys.untyped_storage().data_ptr()
     assert storage.values.untyped_storage().data_ptr() == flat_values.untyped_storage().data_ptr()
 
-    assert one.num_blocks == 1 * (9 + 2) + 2  # 13
-    assert two.num_blocks == 2 * (9 + 2) + 2  # 24
+    assert one.num_blocks == 1 * (9 + 2) + 2
+    assert two.num_blocks == 2 * (9 + 2) + 2
     assert one.scratch_num_blocks == one.scratch_blocks_per_kv_branch
     assert two.scratch_num_blocks == 2 * two.scratch_blocks_per_kv_branch
     assert one.scratch_blocks_per_kv_branch == 2
@@ -624,7 +622,7 @@ def test_scratch_video_span_is_independent_of_managed_inflight_span(monkeypatch)
 
     assert kv.frames_per_block == 1
     assert kv.max_scratch_frames_per_branch == 4
-    assert kv.num_blocks == 12  # nine window + one managed in-flight + two sentinels
+    assert kv.num_blocks == 9 + 1 + 2
     assert kv.scratch_blocks_per_kv_branch == 6  # four current-video + two auxiliary
 
 

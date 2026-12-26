@@ -221,8 +221,6 @@ class ARDiffusionSegmentedKVState:
             or sum(lengths) > self.spec.max_pending_tokens
         ):
             raise ValueError("Invalid segmented KV pending segment lengths")
-        # Bind all ragged spans as one transaction. Publish their views only
-        # after every slot mapping is ready, so a failed mapping leaves no state.
         size = self.cache.block_size
         counts = [-(-length // size) for length in lengths]
         pages = self.cache.cache_manager.available_pages(sum(counts))

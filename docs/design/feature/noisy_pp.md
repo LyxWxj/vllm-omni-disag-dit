@@ -223,7 +223,10 @@ A persistent session keeps its table for the next request. An ephemeral
 request releases its table immediately after the drain. A later request
 can reuse a temporary ring once its previous owner retires.
 `release_history(owner)` drops retained history on reset or close.
-A failed transfer wait leaves the table available for cleanup retry.
+Gloo returns one work handle per operation. A coalesced NCCL batch can
+share one list of handles across sends and receives. Each successful wait
+removes its handle. If a wait fails, the table and unfinished handles stay
+available for a cleanup retry.
 
 ### Same-Step with a first-chunk clean sink
 

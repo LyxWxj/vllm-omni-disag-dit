@@ -277,7 +277,6 @@ def test_attention_reads_only_valid_chunk_pages(stages, ordering, chunk, chunk_t
         )
         torch.testing.assert_close(actual, expected)
 
-        # Changing an unused page must not change the attention output.
         context.key_pool[unused] = 50
         context.value_pool[unused] = -100
         after = paged_write_attn(
@@ -299,7 +298,6 @@ def test_begin_request_rejects_invalid_chunk_length(chunk_tokens):
     ("ordering", "replicas"), [(Ordering.SELF_FORCING, 1), (Ordering.LATEST_KV, 3), (Ordering.SAME_STEP, 2)]
 )
 def test_ring_history_matches_every_planned_source(history, ordering, replicas):
-    # Model the order of attention and direct P2P writes on all ranks.
     steps, blocks, chunks = 2, 2, 12
     plan = build_cell_plan(
         CellSchedule(

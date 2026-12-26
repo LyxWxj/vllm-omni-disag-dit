@@ -271,8 +271,6 @@ class BaseScheduler(ABC):
                         state.diffusion_kv_requests,
                     )
                 except Exception as exc:
-                    # Reservation rolls back on failure and has not yet
-                    # handed any destination pages to the connector.
                     self._finish_requests(
                         {request_id: DiffusionRequestStatus.FINISHED_ERROR},
                         {request_id: str(exc)},
@@ -280,8 +278,6 @@ class BaseScheduler(ABC):
                     continue
                 if allocation is None:
                     break
-                # Check the lookup result before registering destination
-                # pages with the connector: deferred pages can be freed.
                 if not self._can_schedule_waiting(state):
                     self.kv_cache_manager.free_request(request_id)
                     break
@@ -299,8 +295,6 @@ class BaseScheduler(ABC):
                             {request_id: DiffusionRequestStatus.FINISHED_ERROR}, {request_id: str(exc)}
                         )
                         continue
-                    # Other exceptions have no proven rollback. Keep pages
-                    # allocated until the Engine shuts down the Workers.
                     self._kv_transfer_request_ids.update(transfer_ids)
                     if transfer_ids:
                         self._kv_loading_request_ids.add(request_id)
@@ -354,7 +348,6 @@ class BaseScheduler(ABC):
             try:
                 self.kv_cache_manager.schedule(scheduler_output)
             except (ValueError, TypeError, OverflowError) as exc:
-                # Fail this admission without terminating the engine or touching history.
                 ids = scheduler_output.scheduled_request_ids
                 self._finish_requests(
                     {rid: DiffusionRequestStatus.FINISHED_ERROR for rid in ids}, {rid: str(exc) for rid in ids}

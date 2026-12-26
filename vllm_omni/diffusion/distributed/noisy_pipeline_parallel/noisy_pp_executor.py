@@ -356,7 +356,6 @@ class ARDiffusionCellContext:
             or any(item.plan.schedule.ordering is Ordering.SAME_STEP for item in pending)
         ):
             return False
-        # One live ring per admitted request, including ticks where stage zero is idle.
         if len(pending) >= self.spec.max_batch_size or (pending and not self.kv.can_admit(req)):
             return False
         inflight_tokens = {self.kv.chunk_tokens(item.req) for item in self.inflight}

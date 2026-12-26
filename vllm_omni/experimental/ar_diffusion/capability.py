@@ -159,9 +159,7 @@ class ARDiffusionKVCacheSpec:
     model_owned_state_bytes_per_session: int = 0
     max_scratch_frames_per_branch: int | None = None
     segmented: ARDiffusionSegmentedKVSpec | None = None
-    # Extra committed frames sharing a scheduler invocation with one model block.
     prefill_frames: int = 0
-    # A full rollout can turn the window repeatedly before returning to the Scheduler.
     multi_block_rollout: bool = False
 
     def __post_init__(self) -> None:

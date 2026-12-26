@@ -125,8 +125,6 @@ def test_scheduler_window_reservation_crosses_process_boundary():
             if not history:
                 assigned.reverse()
             resident, pages, commits = executor.submit(_window_worker, output).result(timeout=90)
-            # Only positive executes. Its new pages precede its oldest reusable
-            # history, while negative's half of the grant stays untouched.
             cycle = assigned[: len(assigned) // 2 - len(history)] + list(history)
             assert pages == cycle * 6
             assert resident == pages[-2:]
@@ -166,7 +164,6 @@ def test_grants_preserve_ragged_sink_and_cfg_history_across_dispatches(rollout, 
                     values = sign * torch.arange(start, start + length, dtype=keys.dtype)
                     keys[ctx.current_video_slot_mapping] = values[:, None, None]
                     state.commit_paged_context(branch)
-                    # Read the exact sink and recent tokens from their compact positions.
                     end = start + length
                     for position in (*range(24), *range(max(24, end - 48), end)):
                         compact = position if position < 24 else position - adapter.compacted_tokens
@@ -422,7 +419,7 @@ def test_physis_scheduler_reserves_the_worker_same_step_ring(model, default_chun
     req = output.scheduled_new_reqs[0].req
     extra: dict[str, str | int] = {"session_id": "ignored"}
     if model == "wan":
-        extra["num_chunks"] = 2  # A single scheduled chunk needs no extra sink block.
+        extra["num_chunks"] = 2
     req.sampling_params = OmniDiffusionSamplingParams(num_frames=None, extra_args=extra)
     manager.schedule(output)
     plan = pipeline._plan_for(req)[0]
@@ -481,7 +478,7 @@ def test_engine_reservations_reach_worker_and_recover_after_failure(step, explic
     result = engine.execute_fn(output)
     allocation.update(output, result)
     assert result["session"].result is None or not result["session"].result.error
-    assert len(_pages(output)) == 2  # one frame per local CFG branch
+    assert len(_pages(output)) == runner.kv_cache.num_local_kv_branches
     worker = engine.executor.driver_worker.worker
     with pytest.raises(ValueError, match="Stale"), worker._bind_scheduled_kv(output):
         pass
@@ -653,9 +650,10 @@ def test_bounded_session_history_survives_interleaving_eviction_and_reset():
     runner = make_runner(CapablePipeline(lingbot_like_spec(capacity=2)))
     scheduler = RequestScheduler()
     spec = runner.streaming_kv_config(None)
-    scheduler.initialize_streaming_kv([replace(spec, config=replace(spec.config, num_blocks=16))])
+    retained, in_flight, null_block = 2 * 6, 3, 1
+    config = replace(spec.config, num_blocks=retained + in_flight + null_block)
+    scheduler.initialize_streaming_kv([replace(spec, config=config)])
     allocation = scheduler.kv_cache_manager
-    # Six live frames per owner, three in flight and the native null block.
     for tick, owner in enumerate(("default", "b", "default", "b", "default", "c", "c")):
         reset = tick == 6
         args = {} if owner == "default" else {"session_id": owner}
@@ -665,7 +663,7 @@ def test_bounded_session_history_survives_interleaving_eviction_and_reset():
         scheduler.kv_cache_manager.schedule(output)
         assigned = _pages(output, str(tick))
         if tick == 4:
-            assert len(resident) == 12
+            assert len(resident) == retained
             assert resident.isdisjoint(assigned)
         if tick == 5:
             assert set(assigned) <= prior["b"]
@@ -855,7 +853,6 @@ def test_uneven_pp_stages_share_one_pool_and_preserve_local_history(mocker):
     runner = _paged_runner()
     spec = runner.streaming_kv_config(None)
     capacity = spec.policy.regular_blocks + 1
-    # The second stage has two layers and room for exactly one rollout.
     smaller = build_kv_config(runner.kv_cache.spec, ["stage.1", "stage.2"], capacity)
     scheduler = StepScheduler()
     create = mocker.spy(KVCacheManager, "__init__")
