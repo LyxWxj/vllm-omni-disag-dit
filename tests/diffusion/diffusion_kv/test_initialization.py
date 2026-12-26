@@ -12,6 +12,7 @@ import vllm_omni.diffusion.diffusion_kv.initialization as initialization
 import vllm_omni.diffusion.vllm_config as diffusion_vllm_config
 from vllm_omni.diffusion.attention.layer import DiffusionFullAttentionSpec
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
+from vllm_omni.diffusion.diffusion_kv.streaming import StreamingKVConfig
 from vllm_omni.diffusion.sched.request_scheduler import RequestScheduler
 from vllm_omni.quantization import build_quant_config
 
@@ -186,6 +187,8 @@ def test_native_control_plane_config_initializes_scheduler() -> None:
     )
 
     scheduler = RequestScheduler()
+    streaming = StreamingKVConfig(scheduler_kv_cache_config, policy=Mock())
+    scheduler.initialize_streaming_kv([streaming])
     scheduler.initialize(
         od_config,
         kv_cache_config=scheduler_kv_cache_config,
@@ -195,7 +198,11 @@ def test_native_control_plane_config_initializes_scheduler() -> None:
     )
 
     assert scheduler._diffusion_kv_manager is not None
+    assert scheduler.streaming_kv is None
+    with pytest.raises(ValueError, match="cannot own the same stage"):
+        scheduler.initialize_streaming_kv([streaming])
     scheduler.close()
+    assert scheduler._diffusion_kv_manager is None
 
 
 def test_dense_config_keeps_new_paged_sizing_inputs_inactive() -> None:

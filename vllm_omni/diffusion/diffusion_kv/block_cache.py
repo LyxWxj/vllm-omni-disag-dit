@@ -164,6 +164,8 @@ class DiffusionKVBlockBackend:
         if tensor.size % bytes_per_kv_element:
             raise ValueError("KVCacheTensor size cannot be split into separate K and V backing tensors")
         backing_elements = tensor.size // bytes_per_kv_element
+        # The paged-write op mutates both pools. Aliasing K and V can make
+        # Inductor clone an entire pool on every denoising step.
         key_backing = None if device is None else torch.empty(backing_elements, dtype=dtype, device=device)
         value_backing = None if device is None else torch.empty(backing_elements, dtype=dtype, device=device)
         cache = DiffusionKVBlockCache(layout, kv_cache_config, key_backing, value_backing)

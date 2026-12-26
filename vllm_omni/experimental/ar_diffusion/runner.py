@@ -208,7 +208,10 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             spec.multi_block_rollout or spec.segmented is not None,
             self.od_config.step_execution,
         )
-        return StreamingKVConfig(cache.kv_cache_config, window, dp_rank=dp_rank)
+        undo_blocks = 0
+        if spec.segmented is not None:
+            undo_blocks = spec.segmented.pending_blocks(cache.block_size) * cache.num_local_kv_branches
+        return StreamingKVConfig(cache.kv_cache_config, window, dp_rank=dp_rank, undo_blocks=undo_blocks)
 
     def retained_kv(self, owner: str) -> tuple[int, ...]:
         state = self._sessions.get(owner)

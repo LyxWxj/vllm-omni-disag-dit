@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from typing import Protocol, TypeAlias, cast
 
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.request import Request
 
 from vllm_omni.core.sched.utils import free_kv_blocks_in_physical_order
@@ -49,6 +51,12 @@ class NativeSequenceKVPolicy:
 
     def block_ids(self, cache: KVCacheManager, owner: DiffusionKVSequence) -> BlockTable:
         return cache.get_block_ids(owner.request_id)
+
+    def retain_blocks(self, cache: KVCacheManager, blocks: Sequence[KVCacheBlock]) -> None:
+        cache.block_pool.touch(blocks)
+
+    def release_blocks(self, cache: KVCacheManager, blocks: Iterable[KVCacheBlock]) -> None:
+        cache.block_pool.free_blocks(blocks)
 
     def release(self, cache: KVCacheManager, owner: DiffusionKVSequence) -> None:
         if isinstance(owner, DiffusionKVRequest):

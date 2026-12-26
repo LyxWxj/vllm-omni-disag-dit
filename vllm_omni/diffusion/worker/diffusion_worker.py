@@ -1336,17 +1336,35 @@ class DiffusionWorker:
         """Close runner-owned AR state through the collective RPC boundary."""
         return self._run_ar_diffusion_session_lifecycle("close_session", session_id)
 
-    def undo_last_ar_diffusion_segment(self, session_id: str, expected_chunk_index: int) -> dict[str, object]:
+    def undo_last_ar_diffusion_segment(
+        self,
+        session_id: str,
+        expected_chunk_index: int,
+        *,
+        kv_metadata_by_rank: tuple[dict[str, DiffusionKVMetadata], ...] = (),
+    ) -> dict[str, object]:
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session_id must be a non-empty string.")
         if type(expected_chunk_index) is not int or expected_chunk_index < 0:
             raise ValueError("expected_chunk_index must be a non-negative integer.")
         assert self.model_runner is not None, "Model runner not initialized"
         undo = getattr(self.model_runner, "undo_last_segment", None)
-        frame = undo(session_id, expected_chunk_index) if callable(undo) else None
+        metadata = kv_metadata_by_rank[self.rank] if kv_metadata_by_rank else None
+        if metadata is None and getattr(self, "_requires_execution_kv", False):
+            raise RuntimeError("Missing Scheduler KV metadata for undo")
+        binding: AbstractContextManager[None] = nullcontext()
+        if metadata is not None and metadata[session_id].sequences[0].seq_len:
+            binding = self._streaming_kv_runner().bind_diffusion_kv_metadata(metadata, ())
+        with binding:
+            frame = undo(session_id, expected_chunk_index) if callable(undo) else None
         result: dict[str, object] = {"frame_start": frame}
-        if frame is not None and getattr(self, "_requires_execution_kv", False):
-            result["kv_retained"] = self._streaming_kv_runner().retained_kv(session_id)
+        if frame is not None and metadata is not None:
+            result["kv_commit"] = DiffusionKVCommit(
+                session_id,
+                metadata[session_id].allocation_generation,
+                session_id,
+                self._streaming_kv_runner().retained_kv(session_id),
+            )
         return result
 
     def _get_weight_transfer_engine(self) -> WeightTransferEngine:
@@ -2735,6 +2753,8 @@ class WorkerProc:
         if collect_rank_status:
             from vllm_omni.distributed.weight_sharing.runtime import CONTROL_METHOD, RANK_RESULTS_KEY
 
+            if rpc_request.get("collect_rank_results"):
+                status["rank_result"] = result
             if method == CONTROL_METHOD:
                 status[RANK_RESULTS_KEY] = result
             rank_statuses = self._gather_rpc_rank_statuses(status)

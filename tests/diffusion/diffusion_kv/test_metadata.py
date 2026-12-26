@@ -81,7 +81,7 @@ def test_scheduler_copies_opaque_params_to_sequence_requests() -> None:
     )
     scheduler = _MetadataScheduler()
     scheduler.od_config = SimpleNamespace(diffusion_attention_schedule=None)
-    scheduler._kv_allocation = object()
+    scheduler._diffusion_kv_manager = object()
 
     state = scheduler._make_request_state("req-0", request)
 

@@ -51,11 +51,12 @@ Backend-specific staging growth and model-private conditioning remain explicit.
 
 ## Cache ownership
 
-The Scheduler owns `DiffusionKVCacheManager`. MoT uses the stage manager
-to reserve complete CFG sequences. AR-Diffusion and NoisyKV use a manager
-per physical Worker pool because PP stages can have different geometry and
-DP replicas can execute different requests. All three paths call
-`reserve_request` for new pages.
+For MoT, the Scheduler owns a `DiffusionKVCacheManager` that reserves
+complete CFG sequences at request admission. For AR-Diffusion and NoisyKV,
+the Scheduler owns a `StreamingKVAllocation` that coordinates one manager
+per physical Worker pool. PP stages can have different geometry and DP
+replicas can execute different requests. All three paths use `reserve_request`
+for new pages and the native policy for block references.
 
 The Worker's `DiffusionKVModelRunnerBackend` owns the separate contiguous K
 and V backing tensors in `diffusion_kv_backend.block_cache`. The shared
@@ -97,6 +98,12 @@ or Cell ticks.
    ownership. It transfers references to the retained set and releases each
    temporary reservation. A rejected admission preserves the former LRU
    victim. Close, reset and undo retire only confirmed history references.
+
+An undo can restore evicted segments from an archive. The Scheduler reserves
+the declared pending segment capacity on each rank before dispatch. Workers
+stage restored rows in those pages and report a `DiffusionKVCommit` with the
+rewind frame. The Scheduler checks every commit and the common frame boundary
+before replacing history in place, preserving session LRU order.
 
 For AR, a normal call reserves the current span per local CFG branch and
 accounts for prefill on admission. Multi-block rollouts include the visible

@@ -798,6 +798,9 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             "exec_all_ranks": execute_all_ranks,
             "collect_rank_status": collect_rank_status,
         }
+        # Undo returns a different retained page table from each Worker.
+        if collect_rank_status and method == "undo_last_ar_diffusion_segment":
+            rpc_request["collect_rank_results"] = True
 
         # ── Path 1: async execute_model / execute_model_batch ──
         # Request-mode methods use the compute_done/output_ready split
@@ -894,9 +897,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     except Exception as e:
                         logger.warning("SHM unpack failed (data may already be inline): %s", e)
 
-                    response = MultiprocDiffusionExecutor._handle_rpc_response(response)
-
-                    responses.append(response)
+                    result = MultiprocDiffusionExecutor._handle_rpc_response(response)
+                    if rpc_request.get("collect_rank_results"):
+                        return [status["rank_result"] for status in response["rank_statuses"]]
+                    responses.append(result)
 
             return responses[0] if unique_reply_rank is not None else responses
         except Exception as e:

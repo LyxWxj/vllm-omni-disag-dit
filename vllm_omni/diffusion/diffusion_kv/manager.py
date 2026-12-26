@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TypeVar, cast
 
@@ -75,6 +75,17 @@ class DiffusionKVSequenceState(_SequenceRegistry):
         """Return the owner's physical block IDs, grouped in attention order."""
         self.require_current_sequence(owner)
         return self._allocation_policy.block_ids(self.native_manager, owner)
+
+    def _blocks_from_ids(self, block_ids: Iterable[int]) -> list[KVCacheBlock]:
+        blocks = self.native_manager.block_pool.blocks
+        return [blocks[i] for i in block_ids]
+
+    def retain_blocks(self, block_ids: Sequence[int]) -> None:
+        """Keep one reference per page beyond the current reservation."""
+        self._allocation_policy.retain_blocks(self.native_manager, self._blocks_from_ids(block_ids))
+
+    def release_blocks(self, block_ids: Iterable[int]) -> None:
+        self._allocation_policy.release_blocks(self.native_manager, self._blocks_from_ids(block_ids))
 
     def release(self, owner: DiffusionKVSequence) -> None:
         self.require_current_sequence(owner)
@@ -449,7 +460,7 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
             # execution boundary. Pin every distinct hit until each native
             # allocation has taken its own reference; otherwise an earlier
             # branch's miss allocation could evict a later branch's hit.
-            native.block_pool.touch(pinned_blocks)
+            self._allocation_policy.retain_blocks(native, pinned_blocks)
         try:
             for request, hit, blocks in zip(requests, hit_results, computed_blocks, strict=True):
                 self.register_sequence(request)
@@ -480,7 +491,7 @@ class DiffusionKVCacheManager(DiffusionKVSequenceState):
                     if self.sequences.get(request.request_id) is request:
                         self.release(request)
             if pinned_blocks:
-                native.block_pool.free_blocks(reversed(pinned_blocks))
+                self._allocation_policy.release_blocks(native, reversed(pinned_blocks))
 
     def publish_request(self, public_request_id: str) -> None:
         """Publish successfully materialized, block-aligned stable prefixes."""

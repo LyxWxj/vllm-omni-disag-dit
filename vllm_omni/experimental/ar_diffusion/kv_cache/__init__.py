@@ -13,7 +13,6 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.manager import (
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
     ChunkWindowManager,
     ChunkWindowSpec,
-    allocate_kv_pool_with_views,
     chunk_slot_mapping,
     compute_slot_mapping,
     pool_write_chunk,
@@ -38,7 +37,6 @@ __all__ = [
     "ChunkWindowSpec",
     "KVBackend",
     "KVCacheLifecycle",
-    "allocate_kv_pool_with_views",
     "ar_diffusion_paged_attention",
     "build_kv_config",
     "chunk_slot_mapping",

@@ -8,8 +8,7 @@ Cosmos port) reuses unchanged. Three concerns live here:
 * **Slot mapping** — absolute token positions → physical KV-cache slots, the
   standard PagedAttention layout ``slot(pos) = block_id(pos) * block_size +
   (pos % block_size)``.
-* **Pool I/O** — allocate per-layer FlashAttention-compatible paged K/V pools
-  plus flat compatibility views for direct slot writes.
+* **Pool writes** — write chunks into the Worker backend's flat K/V slot views.
 * **Chunk-window eviction** — a sliding-window ``AttentionSpec`` whose unit is a
   *chunk* (``sliding_window = window_chunks * chunk_size``) plus a manager that
   evicts at chunk boundaries. Both Scheduler admission and Worker integer
@@ -25,8 +24,6 @@ from dataclasses import dataclass
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec
-
-from vllm_omni.diffusion.diffusion_kv.storage import allocate_layer_storage
 
 # ── Slot mapping ────────────────────────────────────────────────────────────
 
@@ -83,50 +80,7 @@ def resident_block_ids(block_ids: Sequence[int], null_block_id: int) -> list[int
     return [int(b) for b in block_ids if int(b) != null_block_id]
 
 
-# ── Pool I/O (allocate / write) ─────────────────────────────────────────────
-
-
-def allocate_kv_pool_with_views(
-    num_blocks: int,
-    block_size: int,
-    num_layers: int,
-    num_kv_heads: int,
-    head_dim: int,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> tuple[list[list[torch.Tensor]], list[torch.Tensor], list[torch.Tensor]]:
-    """Allocate vLLM-style paged KV pools plus flat slot-write views.
-
-    Each cache keeps FlashAttention's block-table layout,
-    ``(num_blocks, block_size, num_kv_heads, head_dim)``. The flat K/V views
-    keep ``slot = block_id * block_size + offset`` writes simple without
-    changing the kernel-facing layout, and ``kv_pools[layer][0]`` /
-    ``[1]`` still address K and V.
-
-    K and V are allocated separately rather than as the two halves of one
-    ``(2, ...)`` tensor. Sharing one allocation makes them views of the same
-    storage, and the paged-write custom op declares both as mutated. Inductor's
-    reinplace pass can then re-inplace only the first of the two -- the second
-    hits the "mutated arg aliases a graph input" case in
-    ``_inductor/fx_passes/reinplace.py`` -- so ``auto_functionalized_v2``'s
-    clone of the whole V pool survives into the compiled graph. That clone is
-    one full pool per compiled region per denoising step.
-    """
-    storage = allocate_layer_storage(
-        num_blocks=num_blocks,
-        tokens_per_block=block_size,
-        num_layers=num_layers,
-        num_heads=num_kv_heads,
-        head_dim=head_dim,
-        dtype=dtype,
-        device=device,
-        zero_block_ids=(0,),
-    )
-    kv_pools = [[item.keys, item.values] for item in storage]
-    flat_pools = [item.slot_views() for item in storage]
-    k_pools = [key_pool for key_pool, _ in flat_pools]
-    v_pools = [value_pool for _, value_pool in flat_pools]
-    return kv_pools, k_pools, v_pools
+# ── Pool writes ────────────────────────────────────────────────────────────
 
 
 def pool_write_chunk(

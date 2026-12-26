@@ -32,6 +32,7 @@ class DiffusionKVRequirement:
     reuse: bool = False
     temporary: bool = False
     victim: str | None = None
+    undo: bool = False
 
 
 class StreamingKVPolicy(Protocol):
@@ -46,6 +47,7 @@ class StreamingKVConfig:
     policy: StreamingKVPolicy
     max_batch_size: int = 1
     dp_rank: int | None = None
+    undo_blocks: int = 0
 
 
 class StreamingKVPool:
@@ -69,9 +71,8 @@ class StreamingKVPool:
 
     def release(self, owner: str) -> None:
         pages = self.history.pop(owner, ())
-        pool = self.manager.native_manager.block_pool
         if pages:
-            pool.free_blocks([pool.blocks[i] for i in pages])
+            self.manager.release_blocks(pages)
 
     def _reserve(self, target: DiffusionKVRequirement) -> DiffusionKVMetadata:
         manager = self.manager
@@ -100,9 +101,7 @@ class StreamingKVPool:
             retiring_owner=target.victim,
         )
 
-    def reserve(self, output: DiffusionSchedulerOutput) -> dict[str, DiffusionKVMetadata]:
-        if self.pending:
-            raise RuntimeError("Previous streaming KV execution has not retired")
+    def requirements(self, output: DiffusionSchedulerOutput) -> list[DiffusionKVRequirement]:
         if self.spec.dp_rank is not None and len(output.scheduled_new_reqs) > 1:
             items = output.scheduled_new_reqs
             output = replace(output, scheduled_new_reqs=[items[self.spec.dp_rank % len(items)]])
@@ -111,6 +110,9 @@ class StreamingKVPool:
             raise DiffusionKVAdmissionError("Missing streaming KV requirements for scheduled requests")
         if len({t.owner_id for t in targets}) != len(targets):
             raise DiffusionKVAdmissionError("Duplicate KV owner in streaming diffusion batch")
+        return targets
+
+    def reserve(self, targets: list[DiffusionKVRequirement]) -> dict[str, DiffusionKVMetadata]:
         self.pending = {t.request_id: t for t in targets}
         temporary = [t for t in targets if t.temporary]
         if len(temporary) <= self.spec.max_batch_size:
@@ -130,15 +132,14 @@ class StreamingKVPool:
         self.cancelled.clear()
         self.reservations.clear()
 
-    def validate(self, metadata: DiffusionKVMetadata, commit: DiffusionKVCommit) -> None:
-        target = self.pending[metadata.request_id]
+    def validate(self, rid: str, commit: DiffusionKVCommit) -> None:
+        target = self.pending[rid]
         pages = commit.block_ids
-        generation, allowed = self.reservations[metadata.request_id]
+        generation, allowed = self.reservations[rid]
         if (
             commit.request_id != target.request_id
             or commit.owner_id != target.owner_id
             or commit.allocation_generation != generation
-            or commit.allocation_generation != metadata.allocation_generation
             or any(type(page) is not int for page in pages)
             or len(set(pages)) != len(pages)
             or not allowed.issuperset(pages)
@@ -153,28 +154,18 @@ class StreamingKVPool:
         if commit.request_id in self.cancelled:
             self.release(target.victim or target.owner_id)
             return
-        pool = self.manager.native_manager.block_pool
         owner = target.owner_id
-        old = self.history.get(target.victim or owner, ())
-        if old == commit.block_ids and target.victim is None and owner in self.history and (old or commit.keep_owner):
-            self.history.move_to_end(owner)
+        if not commit.block_ids and not (commit.keep_owner or target.undo):
+            self.release(target.victim or owner)
             return
-        if commit.block_ids:
-            pool.touch([pool.blocks[i] for i in commit.block_ids])
-        self.release(target.victim or owner)
-        if commit.block_ids or commit.keep_owner:
+        if target.victim is not None or self.history.get(owner) != commit.block_ids:
+            # Keep reused pages live while transferring the old references.
+            self.manager.retain_blocks(commit.block_ids)
+            old = self.history.pop(target.victim, ()) if target.victim is not None else self.history.get(owner, ())
+            self.manager.release_blocks(old)
             self.history[owner] = commit.block_ids
-
-    def trim(self, owner: str, retained: tuple[int, ...]) -> None:
-        old = self.history.get(owner, ())
-        if len(set(retained)) != len(retained) or not set(old).issuperset(retained):
-            raise RuntimeError("Invalid retained streaming KV pages after undo")
-        pool = self.manager.native_manager.block_pool
-        released = set(old).difference(retained)
-        if released:
-            pool.free_blocks([pool.blocks[i] for i in released])
-        if owner in self.history:
-            self.history[owner] = retained
+        if not target.undo:
+            self.history.move_to_end(owner)
 
     def close(self) -> None:
         self.rollback()
@@ -190,13 +181,23 @@ class StreamingKVAllocation:
         self.pools = [StreamingKVPool(spec) for spec in specs]
 
     def schedule(self, output: DiffusionSchedulerOutput) -> None:
-        if not output.scheduled_request_ids:
-            return
+        if output.scheduled_request_ids:
+            output.kv_metadata_by_rank = self._reserve([pool.requirements(output) for pool in self.pools])
+
+    def reserve_undo(self, owner: str) -> tuple[dict[str, DiffusionKVMetadata], ...]:
+        """Stage archived segments without overwriting the current history."""
+        requirements = []
+        for pool in self.pools:
+            count = pool.spec.undo_blocks if owner in pool.history else 0
+            requirements.append([DiffusionKVRequirement(owner, owner, count, undo=True)])
+        return self._reserve(requirements)
+
+    def _reserve(self, requirements: list[list[DiffusionKVRequirement]]) -> tuple[dict[str, DiffusionKVMetadata], ...]:
         if any(pool.pending for pool in self.pools):
             raise RuntimeError("Previous streaming KV execution has not retired")
         try:
-            output.kv_metadata_by_rank = tuple(pool.reserve(output) for pool in self.pools)
-            for pool, tables in zip(self.pools, output.kv_metadata_by_rank, strict=True):
+            by_rank = tuple(pool.reserve(targets) for pool, targets in zip(self.pools, requirements, strict=True))
+            for pool, tables in zip(self.pools, by_rank, strict=True):
                 pool.reservations = {
                     rid: (
                         item.allocation_generation,
@@ -204,6 +205,7 @@ class StreamingKVAllocation:
                     )
                     for rid, item in tables.items()
                 }
+            return by_rank
         except Exception:
             for pool in self.pools:
                 pool.rollback()
@@ -225,10 +227,10 @@ class StreamingKVAllocation:
                     # Lost replies cannot establish that Worker transport retired.
                     # Quarantine the outstanding pages until explicit cleanup.
                     raise RuntimeError(f"Missing streaming KV commit for {rid!r}")
-                if metadata.request_id != rid:
-                    raise RuntimeError("Mismatched streaming KV dispatch")
                 commit = commits[rank][rid]
-                pool.validate(metadata, commit)
+                if metadata.request_id != rid or metadata.allocation_generation != commit.allocation_generation:
+                    raise RuntimeError("Invalid streaming KV commit")
+                pool.validate(rid, commit)
                 updates.append((pool, commit))
         for pool, commit in updates:
             pool.commit(commit)
@@ -243,8 +245,43 @@ class StreamingKVAllocation:
             elif target is None:
                 pool.release(rid)
 
+    def undo(self, owner: str, replies: Sequence[object]) -> None:
+        """Validate the entire undo before retiring any rank's history."""
+        if len(replies) != len(self.pools):
+            raise RuntimeError("Missing rank-local KV undo confirmation")
+        updates = []
+        frames = set()
+        for pool, reply in zip(self.pools, replies, strict=True):
+            target = pool.pending.get(owner)
+            if target is None or not target.undo:
+                raise RuntimeError("Missing streaming KV undo reservation")
+            if not isinstance(reply, dict) or "frame_start" not in reply:
+                raise RuntimeError("Missing rank-local KV undo confirmation")
+            frame = reply["frame_start"]
+            if frame is not None and (type(frame) is not int or frame < 0):
+                raise RuntimeError("Invalid streaming KV undo frame boundary")
+            frames.add(frame)
+            if frame is None:
+                continue
+            commit = reply.get("kv_commit")
+            if not isinstance(commit, DiffusionKVCommit) or not commit.admitted:
+                raise RuntimeError("Missing rank-local KV undo commit")
+            pool.validate(owner, commit)
+            updates.append((pool, reply, commit))
+        if len(frames) != 1:
+            raise RuntimeError("Streaming KV ranks disagree on the undo frame boundary")
+        for pool, reply, commit in updates:
+            pool.commit(commit)
+            reply.pop("kv_commit", None)
+        for pool in self.pools:
+            pool.rollback()
+
     def release(self, owner: str) -> None:
         for pool in self.pools:
+            # A confirmed close/reset also retires an unconfirmed undo RPC.
+            target = pool.pending.get(owner)
+            if target is not None and target.undo:
+                pool.rollback()
             pool.release(owner)
 
     def close(self) -> None:

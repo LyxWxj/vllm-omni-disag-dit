@@ -1275,14 +1275,7 @@ class DiffusionEngine:
             elif task.method == "resume_scheduler":
                 self._open_scheduling_gate()
             else:
-                result = self.executor.collective_rpc(
-                    method=task.method,
-                    timeout=remaining,
-                    args=task.args,
-                    kwargs=task.kwargs,
-                    unique_reply_rank=task.unique_reply_rank,
-                )
-                self._retire_streaming_history(task.method, task.args, task.kwargs, result)
+                result = self._execute_rpc(task.method, remaining, task.args, task.kwargs, task.unique_reply_rank)
         except BaseException as exc:  # noqa: BLE001 - propagate to caller
             try_set_exception(fut, exc)
             if isinstance(exc, Exception) and self._uni_executor_unavailable():
@@ -1295,22 +1288,29 @@ class DiffusionEngine:
                     self._cv.notify_all()
             try_set_result(fut, result)
 
-    def _retire_streaming_history(self, method: str, args: tuple, kwargs: dict | None, result: object = None) -> None:
-        if method not in ("close_ar_diffusion_session", "reset_ar_diffusion_session", "undo_last_ar_diffusion_segment"):
-            return
-        allocation = getattr(self.scheduler, "streaming_kv", None)
+    def _execute_rpc(
+        self, method: str, timeout: float | None, args: tuple, kwargs: dict | None, unique_reply_rank: int | None
+    ) -> object:
+        undo = method == "undo_last_ar_diffusion_segment"
+        allocation = None
+        if undo or method in ("close_ar_diffusion_session", "reset_ar_diffusion_session"):
+            allocation = self.scheduler.streaming_kv
+        if allocation is not None:
+            if unique_reply_rank is not None and (self.od_config.num_gpus or 1) > 1:
+                raise ValueError("Streaming KV session operations require all Worker ranks")
+            owner = args[0] if args else (kwargs or {})["session_id"]
+            if undo:
+                kwargs = {**(kwargs or {}), "kv_metadata_by_rank": allocation.reserve_undo(owner)}
+        result = self.executor.collective_rpc(
+            method=method, timeout=timeout, args=args, kwargs=kwargs, unique_reply_rank=unique_reply_rank
+        )
         if allocation is None:
-            return
-        owner = args[0] if args else (kwargs or {})["session_id"]
-        if method == "undo_last_ar_diffusion_segment":
-            replies = result if isinstance(result, list) else [result]
-            if len(replies) != len(allocation.pools):
-                raise RuntimeError("Missing rank-local KV undo confirmation")
-            for pool, reply in zip(allocation.pools, replies, strict=True):
-                if isinstance(reply, dict) and "kv_retained" in reply:
-                    pool.trim(owner, reply.pop("kv_retained"))
+            return result
+        if undo:
+            allocation.undo(owner, result if isinstance(result, list) else [result])
         elif result is None or result is True or (isinstance(result, list) and all(v is True for v in result)):
             allocation.release(owner)
+        return result
 
     def _fail_pending_rpcs(self, exc: BaseException) -> None:
         while True:
@@ -2381,15 +2381,7 @@ class DiffusionEngine:
                         raise self._closed_error()
                     if method in ("pause_scheduler", "resume_scheduler"):
                         return self._run_engine_control(method, timeout, kwargs)
-                    result = self.executor.collective_rpc(
-                        method=method,
-                        timeout=timeout,
-                        args=args,
-                        kwargs=kwargs,
-                        unique_reply_rank=unique_reply_rank,
-                    )
-                    self._retire_streaming_history(method, args, kwargs, result)
-                    return result
+                    return self._execute_rpc(method, timeout, args, kwargs, unique_reply_rank)
 
         task = self._submit_rpc(method, timeout, args, kwargs, unique_reply_rank)
         try:

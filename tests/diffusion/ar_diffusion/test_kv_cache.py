@@ -11,7 +11,7 @@ import pytest
 import torch
 from vllm.v1.request import RequestStatus
 
-from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage, allocate_layer_storage
+from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache import (
     ARDiffusionKVCache,
@@ -19,7 +19,6 @@ from vllm_omni.experimental.ar_diffusion.kv_cache import (
     ARDiffusionRequestAdapter,
     ChunkWindowManager,
     ChunkWindowSpec,
-    allocate_kv_pool_with_views,
     build_kv_config,
     compute_num_blocks,
 )
@@ -149,52 +148,20 @@ def test_compute_num_blocks():
 
 
 def test_paged_pool_layout_exposes_flat_slot_views():
-    kv_pools, k_pools, v_pools = allocate_kv_pool_with_views(
-        num_blocks=4,
-        block_size=BLOCK,
-        num_layers=1,
-        num_kv_heads=4,
-        head_dim=64,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
-    key_cache, value_cache = kv_pools[0]
-    assert key_cache.shape == value_cache.shape == (4, BLOCK, 4, 64)
-    assert k_pools[0].shape == (4 * BLOCK, 4, 64)
-    assert v_pools[0].shape == (4 * BLOCK, 4, 64)
-
-    # The flat views must alias their block-shaped cache, so a slot write is
-    # visible through the layout the attention kernel reads.
-    k_pools[0][BLOCK + 3].fill_(7)
-    v_pools[0][2 * BLOCK + 5].fill_(11)
-    assert torch.equal(key_cache[1, 3], k_pools[0][BLOCK + 3])
-    assert torch.equal(value_cache[2, 5], v_pools[0][2 * BLOCK + 5])
-
-
-def test_shared_layer_storage_exposes_block_and_slot_views_without_copying():
-    (storage,) = allocate_layer_storage(
-        num_blocks=4,
-        tokens_per_block=BLOCK,
-        num_layers=1,
-        num_heads=4,
-        head_dim=8,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-        zero_block_ids=(0,),
-    )
-
+    cache = _make_kv(local_branches=1)
+    storage = cache.blocks.layer_storage(0)
+    flat_keys, flat_values = cache.blocks.slot_views(0)
     assert isinstance(storage, DiffusionKVBlockStorage)
-    assert storage.keys.shape == storage.values.shape == (4, BLOCK, 4, 8)
-    flat_keys, flat_values = storage.slot_views()
-    assert storage.keys.untyped_storage().data_ptr() != storage.values.untyped_storage().data_ptr()
-    assert storage.keys.untyped_storage().data_ptr() == flat_keys.untyped_storage().data_ptr()
-    assert storage.values.untyped_storage().data_ptr() == flat_values.untyped_storage().data_ptr()
+    assert storage.keys.shape == storage.values.shape == (cache.num_blocks_total, BLOCK, 4, 64)
+    assert flat_keys.shape == flat_values.shape == (cache.num_blocks_total * BLOCK, 4, 64)
     assert torch.count_nonzero(storage.keys[0]) == 0
+    assert torch.count_nonzero(storage.values[0]) == 0
 
-    flat_keys[BLOCK + 2].fill_(7)
-    flat_values[BLOCK + 3].fill_(11)
-    assert torch.equal(storage.keys[1, 2], flat_keys[BLOCK + 2])
-    assert torch.equal(storage.values[1, 3], flat_values[BLOCK + 3])
+    # Slot writes must be visible in the block views consumed by attention.
+    flat_keys[BLOCK + 3].fill_(7)
+    flat_values[2 * BLOCK + 5].fill_(11)
+    assert torch.all(storage.keys[1, 3] == 7)
+    assert torch.all(storage.values[2, 5] == 11)
 
 
 def test_shared_storage_adopts_native_cache_as_strided_zero_copy_views():
@@ -241,30 +208,21 @@ def test_key_and_value_caches_do_not_share_storage():
     into the compiled graph -- one full pool copied per compiled region per
     denoising step.
     """
-    kv_pools, k_pools, v_pools = allocate_kv_pool_with_views(
-        num_blocks=4,
-        block_size=BLOCK,
-        num_layers=2,
-        num_kv_heads=4,
-        head_dim=64,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
-    seen: set[int] = set()
-    for layer, (key_cache, value_cache) in enumerate(kv_pools):
-        k_storage = key_cache.untyped_storage().data_ptr()
-        v_storage = value_cache.untyped_storage().data_ptr()
-        assert k_storage != v_storage, f"layer {layer}: K and V share one allocation"
-        assert k_pools[layer].untyped_storage().data_ptr() == k_storage
-        assert v_pools[layer].untyped_storage().data_ptr() == v_storage
-        seen.update((k_storage, v_storage))
-    # Every layer's K and V are distinct allocations as well.
-    assert len(seen) == 2 * len(kv_pools)
+    cache = _make_kv(local_branches=1, num_layers=2)
+    first = cache.blocks.layer_storage(0)
+    second = cache.blocks.layer_storage(1)
+    assert first.keys.untyped_storage().data_ptr() != first.values.untyped_storage().data_ptr()
+    for layer0, layer1 in ((first.keys, second.keys), (first.values, second.values)):
+        assert layer0.untyped_storage().data_ptr() == layer1.untyped_storage().data_ptr()
+        assert layer1.storage_offset() == layer0.storage_offset() + layer0.numel()
 
-    # Negative control: writing V must not disturb K.
-    k_pools[0].fill_(0)
-    v_pools[0].fill_(5)
-    assert torch.equal(k_pools[0], torch.zeros_like(k_pools[0]))
+    # A slot write must affect only the selected layer and pool.
+    first.keys.zero_()
+    second.values.zero_()
+    cache.blocks.value_pools[0].fill_(5)
+    assert torch.all(first.values == 5)
+    assert torch.count_nonzero(first.keys) == 0
+    assert torch.count_nonzero(second.values) == 0
 
 
 def _pool_sized_allocations(code: str, pool_numel: int) -> list[int]:
@@ -345,30 +303,19 @@ def test_compiled_paged_write_does_not_clone_the_pool():
         f"unexpected mutated argument in the real paged-write op: {real_mutated}"
     )
 
-    num_blocks, heads, dim = 8, 4, 16
-    cache_shape = (num_blocks, BLOCK, heads, dim)
-    pool_numel = num_blocks * BLOCK * heads * dim
+    cache = _make_kv(local_branches=1)
+    storage = cache.blocks.layer_storage(0)
+    pool_numel = storage.keys.numel()
 
     # Positive control: one allocation, K and V aliasing it.
-    shared = torch.empty(2, *cache_shape)
+    shared = torch.empty(2, *storage.keys.shape, dtype=storage.keys.dtype)
     shared_allocations = _pool_sized_allocations(_generated_code_for_pools(shared[0], shared[1]), pool_numel)
     assert shared_allocations, (
         "the shared layout produced no pool-sized allocation, so this test can no "
         "longer tell the two layouts apart -- inductor's codegen or the detector changed"
     )
 
-    # The allocator under test.
-    kv_pools, _, _ = allocate_kv_pool_with_views(
-        num_blocks=num_blocks,
-        block_size=BLOCK,
-        num_layers=1,
-        num_kv_heads=heads,
-        head_dim=dim,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
-    key_cache, value_cache = kv_pools[0]
-    separate_allocations = _pool_sized_allocations(_generated_code_for_pools(key_cache, value_cache), pool_numel)
+    separate_allocations = _pool_sized_allocations(_generated_code_for_pools(storage.keys, storage.values), pool_numel)
     assert not separate_allocations, (
         "the compiled graph allocates a pool-sized buffer, so the pool is being cloned "
         f"rather than written in place: {separate_allocations} (control saw {shared_allocations})"
@@ -594,6 +541,7 @@ def test_shipped_lingbot_geometry_tuned_fraction_admits_two_sessions():
 def _make_kv(
     *,
     local_branches,
+    num_layers=1,
     num_frame_per_block=2,
     window_chunks=9,
     max_scratch_frames_per_branch=None,
@@ -604,7 +552,7 @@ def _make_kv(
         if local_branches == 1
         else (ARDiffusionKVBranchSpec("positive", 0), ARDiffusionKVBranchSpec("negative", 1))
     )
-    page_bytes = 2 * BLOCK * 4 * 64 * torch.float32.itemsize
+    page_bytes = 2 * num_layers * BLOCK * 4 * 64 * torch.float32.itemsize
     scratch_frames = num_frame_per_block if max_scratch_frames_per_branch is None else max_scratch_frames_per_branch
     declared_scratch_blocks = (max_scratch_tokens_per_branch + BLOCK - 1) // BLOCK
     scratch_blocks = local_branches * (scratch_frames + declared_scratch_blocks)
@@ -616,7 +564,7 @@ def _make_kv(
             window_chunks=window_chunks,
             gpu_memory_fraction=1.0,
         ),
-        num_layers=1,
+        num_layers=num_layers,
         num_kv_heads=4,
         head_size=64,
         dtype=torch.float32,

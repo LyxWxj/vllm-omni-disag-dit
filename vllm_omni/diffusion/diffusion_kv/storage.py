@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -74,31 +73,3 @@ class DiffusionKVBlockStorage:
         torch._dynamo.mark_static_address(keys)
         torch._dynamo.mark_static_address(values)
         return keys, values
-
-
-def allocate_layer_storage(
-    *,
-    num_blocks: int,
-    tokens_per_block: int,
-    num_layers: int,
-    num_heads: int,
-    head_dim: int,
-    dtype: torch.dtype,
-    device: torch.device,
-    zero_block_ids: Sequence[int] = (),
-) -> list[DiffusionKVBlockStorage]:
-    """Allocate independent, layer-local K/V block storage."""
-    if min(num_layers, num_blocks, tokens_per_block, num_heads, head_dim) <= 0:
-        raise ValueError("Diffusion K/V storage dimensions must be positive")
-    if any(block_id < 0 or block_id >= num_blocks for block_id in zero_block_ids):
-        raise ValueError(f"Zero-initialized block IDs {zero_block_ids} exceed pool capacity {num_blocks}")
-    block_shape = (num_blocks, tokens_per_block, num_heads, head_dim)
-    layers = []
-    for _ in range(num_layers):
-        keys = torch.empty(block_shape, dtype=dtype, device=device)
-        values = torch.empty(block_shape, dtype=dtype, device=device)
-        for block_id in zero_block_ids:
-            keys[block_id].zero_()
-            values[block_id].zero_()
-        layers.append(DiffusionKVBlockStorage(keys, values))
-    return layers

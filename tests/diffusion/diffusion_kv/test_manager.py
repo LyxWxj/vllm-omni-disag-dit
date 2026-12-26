@@ -77,13 +77,23 @@ def test_manager_dispatches_allocation_to_policy_members(mocker):
     policy = manager._allocation_policy
     allocate = mocker.spy(policy, "allocate")
     block_ids = mocker.spy(policy, "block_ids")
+    retain_blocks = mocker.spy(policy, "retain_blocks")
+    release_blocks = mocker.spy(policy, "release_blocks")
     release = mocker.spy(policy, "release")
     assert manager.allocate(sequence, BLOCK_SIZE)
     allocate.assert_called_once_with(manager.native_manager, sequence, BLOCK_SIZE, prefix=None)
-    assert manager.block_ids(sequence) == manager.native_manager.get_block_ids(sequence.request_id)
+    (pages,) = manager.block_ids(sequence)
+    assert (pages,) == manager.native_manager.get_block_ids(sequence.request_id)
     block_ids.assert_called_once_with(manager.native_manager, sequence)
+    block = manager.native_manager.block_pool.blocks[pages[0]]
+    manager.retain_blocks(pages)
+    retain_blocks.assert_called_once_with(manager.native_manager, [block])
     manager.release(sequence)
     release.assert_called_once_with(manager.native_manager, sequence)
+    assert block.ref_cnt == 1
+    manager.release_blocks(pages)
+    release_blocks.assert_called_once_with(manager.native_manager, [block])
+    assert block.ref_cnt == 0
     manager.close()
 
 

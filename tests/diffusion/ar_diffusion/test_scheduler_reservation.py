@@ -252,9 +252,17 @@ def test_segment_reservations_reuse_only_retired_pages():
         assert pool.history["session"] == tuple(segments.resident_block_ids())
         assert not pool.pending
     retained = pool.history["session"]
-    pool.trim("session", retained[:1])
+    (undo,) = allocation.reserve_undo("session")
+    commit = DiffusionKVCommit("session", undo["session"].allocation_generation, "session", retained[:1])
+    allocation.undo("session", [{"frame_start": 1, "kv_commit": commit}])
     assert pool.history["session"] == retained[:1]
     assert pool.manager.native_manager.block_pool.get_num_free_blocks() == pool.spec.config.num_blocks - 2
+    allocation.reserve_undo("session")
+    with pytest.raises(RuntimeError, match="Missing rank-local"):
+        allocation.undo("session", [])
+    allocation.release("session")
+    assert not pool.history
+    _assert_released(scheduler)
     scheduler.close()
 
 
@@ -410,8 +418,8 @@ def test_noisy_batch_reservations_follow_session_even_in_reverse_order():
         assert cache.cache_manager._pages is None
         _assert_released(scheduler)
     assert len(allocation.pools[0].history) == 2
-    runner.release_noisy_kv("world-a")
-    engine._retire_streaming_history("close_ar_diffusion_session", ("world-a",), {})
+    runner.close_session = runner.release_noisy_kv
+    engine._execute_rpc("close_ar_diffusion_session", None, ("world-a",), {}, None)
     assert list(allocation.pools[0].history) == ["world-b"]
     scheduler.close()
 
@@ -664,6 +672,47 @@ def test_unconfirmed_or_forged_commit_preserves_all_rank_reservations():
     allocation.update(wave, RunnerOutput("session", kv_commits=tuple(commits)))
     _assert_released(scheduler)
     scheduler.close()
+
+
+def test_undo_validates_all_ranks_before_retiring_history():
+    runner = _paged_runner()
+    engine = _engine(runner, step=True, explicit=True)
+    spec = runner.streaming_kv_config(None)
+    engine.scheduler.initialize_streaming_kv([spec, spec])
+    allocation = engine.scheduler.streaming_kv
+    output = _wave()
+    allocation.schedule(output)
+    commits = []
+    for rank in range(2):
+        generation = output.kv_metadata.for_rank(rank)["session"].allocation_generation
+        pages = tuple(_pages(output, rank=rank)[:2])
+        commits.append({"session": DiffusionKVCommit("session", generation, "session", pages)})
+    allocation.update(output, RunnerOutput("session", kv_commits=tuple(commits)))
+    original = [pool.history["session"] for pool in allocation.pools]
+    grants = allocation.reserve_undo("session")
+    replies = []
+    for rank, table in enumerate(grants):
+        commit = DiffusionKVCommit(
+            "session", table["session"].allocation_generation, "session", original[rank][rank : rank + 1]
+        )
+        replies.append({"frame_start": 8, "kv_commit": commit})
+    with pytest.raises(RuntimeError, match="Missing rank-local"):
+        allocation.undo("session", replies[:1])
+    with pytest.raises(RuntimeError, match="Invalid streaming KV commit"):
+        allocation.undo("session", [replies[0], {"frame_start": 8, "kv_commit": replace(commit, block_ids=(0,))}])
+    with pytest.raises(RuntimeError, match="Invalid streaming KV commit"):
+        allocation.undo("session", [replies[0], {"frame_start": 8, "kv_commit": commits[1]["session"]}])
+    with pytest.raises(RuntimeError, match="Invalid streaming KV undo frame"):
+        allocation.undo("session", [replies[0], {"frame_start": -1}])
+    with pytest.raises(RuntimeError, match="disagree"):
+        allocation.undo("session", [replies[0], {"frame_start": None}])
+    assert [pool.history["session"] for pool in allocation.pools] == original
+
+    allocation.undo("session", replies)
+    assert replies == [{"frame_start": 8}, {"frame_start": 8}]
+    assert [pool.history["session"] for pool in allocation.pools] == [original[0][:1], original[1][1:]]
+    _assert_released(engine.scheduler)
+    engine.scheduler.close()
 
 
 def test_returned_batch_error_retires_only_the_failed_noisy_session():

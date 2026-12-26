@@ -853,6 +853,45 @@ def test_undo_failed_second_layer_preserves_current_history_and_can_retry(undo_r
     runner.close_session("s")
 
 
+def test_scheduled_undo_restores_archived_rows_into_granted_pages(undo_runner):
+    from tests.diffusion.ar_diffusion.test_scheduler_reservation import _assert_released, _engine
+    from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
+    from vllm_omni.diffusion.worker.utils import RunnerOutput
+
+    runner = undo_runner
+    engine = _engine(runner, step=False, explicit=True)
+    allocation = engine.scheduler.streaming_kv
+    pool = allocation.pools[0]
+
+    def generate(index):
+        tick = batch(index=index)
+        (req,) = tick.requests
+        new = NewRequestData(req.request_id, req)
+        output = DiffusionSchedulerOutput(index, [new], CachedRequestData.make_empty(), set(), 1, 0)
+        allocation.schedule(output)
+        metadata = output.kv_metadata.for_rank(0)
+        with runner.bind_diffusion_kv_metadata(metadata, [req]):
+            video = execute(runner, tick).output["payload"]["video"]
+        allocation.update(output, RunnerOutput(req.request_id, kv_commits=(runner.kv_commits(metadata),)))
+        return video
+
+    generate(0)
+    generate(1)
+    expected = generate(2)
+    before = pool.history["s"]
+    method = "undo_last_ar_diffusion_segment"
+    assert engine._execute_rpc(method, None, ("s", 1), {}, None) == [{"frame_start": None}]
+    assert pool.history["s"] == before
+    _assert_released(engine.scheduler)
+    (result,) = engine._execute_rpc(method, None, ("s", 2), {}, None)
+    assert result["frame_start"] is not None and "kv_commit" not in result
+    assert set(pool.history["s"]) - set(before)
+    assert pool.history["s"] == runner.retained_kv("s")
+    _assert_released(engine.scheduler)
+    np.testing.assert_array_equal(generate(2), expected)
+    engine.scheduler.close()
+
+
 def test_default_recent_undo_is_non_destructive(recent_runner):
     runner = recent_runner
     assert runner.undo_last_segment("absent", 0) is None
