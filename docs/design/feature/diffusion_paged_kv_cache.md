@@ -73,9 +73,10 @@ At the data-plane layer, native paged attention, AR-Diffusion, and NoisyKV
 share a layer-local K/V block representation. The canonical page view is
 `[blocks, tokens_per_block, heads, head_dim]`. Native backends keep their
 physical cache tensor and adopt strided K/V views over it. AR-Diffusion and
-NoisyKV use separate K and V pools. Their slot-write path may retain flat
-token-slot views when `Tensor.view` can preserve the allocation without
-copying. Their page-window and ring/Plane mappings remain policy-owned.
+NoisyKV use separate contiguous K and V backing tensors. Their shared
+`KVCacheConfig` lists Plane-layer views, and the Worker derives page and flat
+token-slot views from its tensor strides. Their page-window and ring/Plane
+mappings remain policy-owned.
 
 ```mermaid
 flowchart LR

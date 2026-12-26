@@ -7,8 +7,9 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor
-from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockCache
+from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockBackend
 from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout
+from vllm_omni.diffusion.diffusion_kv.layout import build_kv_cache_tensor as build_diffusion_kv_cache_tensor
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVAdmissionError, DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVContext, DiffusionKVRequest
 
@@ -103,12 +104,41 @@ def test_shared_lifecycle_publishes_mot_prefix_and_releases_all_cfg_rows():
 
 @pytest.mark.parametrize("planes", [1, 3])
 def test_shared_block_cache_plane_layout_and_flat_views(planes):
+    layer_names = [f"plane.{plane}.layer.{layer}" for plane in range(planes) for layer in range(2)]
+    spec = AttentionSpec(block_size=12, num_kv_heads=2, head_size=8, dtype=torch.float32)
+    config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[build_diffusion_kv_cache_tensor(spec, 4, layer_names)],
+        kv_cache_groups=[full_attention_group(layer_names, spec)],
+    )
     layout = DiffusionKVBlockLayout(
         num_layers=2, num_blocks=4, tokens_per_block=12, num_heads=2, head_dim=8, num_planes=planes
     )
     assert layout.shape == (planes, 2, 4, 12, 2, 8)
-    cache = DiffusionKVBlockCache(layout)
-    cache.allocate_storage(dtype=torch.float32, device=torch.device("cpu"), zero_block_ids=(0,))
+    backend = DiffusionKVBlockBackend()
+    backend.initialize_block_cache(
+        layout,
+        kv_cache_config=config,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    cache = backend.block_cache
+    assert cache is not None
+    assert cache.key_backing.numel() == 2 * 4 * 12 * 2 * 8 * planes
+    assert cache.value_backing.numel() == cache.key_backing.numel()
+    key_storage_ptrs = {
+        cache.layer_storage(layer, plane).keys.untyped_storage().data_ptr()
+        for plane in range(planes)
+        for layer in range(2)
+    }
+    value_storage_ptrs = {
+        cache.layer_storage(layer, plane).values.untyped_storage().data_ptr()
+        for plane in range(planes)
+        for layer in range(2)
+    }
+    assert key_storage_ptrs == {cache.key_backing.untyped_storage().data_ptr()}
+    assert value_storage_ptrs == {cache.value_backing.untyped_storage().data_ptr()}
+    assert key_storage_ptrs.isdisjoint(value_storage_ptrs)
     assert list(layout.attention_pages(2, 4, 8)) == [6, 7]
     allocated = 0
     for plane in range(planes):

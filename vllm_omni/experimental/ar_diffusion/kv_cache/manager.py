@@ -195,17 +195,33 @@ def compute_num_blocks(
     return max(0, budget // page_size_bytes)
 
 
-def build_kv_config(spec: ChunkWindowSpec, layer_names: Sequence[str], num_blocks: int) -> KVCacheConfig:
-    """Describe local tensor geometry for the Scheduler's physical block pool."""
+def build_kv_config(
+    spec: ChunkWindowSpec,
+    layer_names: Sequence[str],
+    num_blocks: int,
+    *,
+    physical_num_blocks: int | None = None,
+) -> KVCacheConfig:
+    """Describe Scheduler capacity and Worker tensor placement in one config."""
     layer_names = list(layer_names)
+    physical_num_blocks = num_blocks if physical_num_blocks is None else physical_num_blocks
+    if num_blocks <= 0 or physical_num_blocks < num_blocks:
+        raise ValueError(f"Invalid KV block capacities: managed={num_blocks}, physical={physical_num_blocks}")
     layer_config = ChunkWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
     group = KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer_config))
-    tensors = [build_kv_cache_tensor(spec, num_blocks, layer_names)]
+    # Scheduler capacity stays at num_blocks. The tensor layout includes AR
+    # scratch and private superpage pages through physical_num_blocks.
+    tensors = [build_kv_cache_tensor(spec, physical_num_blocks, layer_names)]
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=[group],
     )
+
+
+def _plane_layer_names(prefix: str, num_planes: int, num_layers: int) -> list[str]:
+    """Return the stable plane-major layer order used by Worker tensor views."""
+    return [f"{prefix}.plane.{plane}.layer.{layer}" for plane in range(num_planes) for layer in range(num_layers)]
 
 
 @dataclass
@@ -565,13 +581,19 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
                 self.model_owned_state_reserved_bytes / (1024 * 1024),
             )
 
-        layer_names = [f"ar_diffusion.layer.{i}" for i in range(num_layers)]
-        self.kv_cache_config = build_kv_config(self.spec, layer_names, num_blocks)
+        layer_names = _plane_layer_names("ar_diffusion", 1, num_layers)
+        num_blocks_total = num_blocks + self.scratch_num_blocks + self.superpage_private_pages
+        self.kv_cache_config = build_kv_config(
+            self.spec,
+            layer_names,
+            num_blocks,
+            physical_num_blocks=num_blocks_total,
+        )
         self.cache_manager = DiffusionKVWorkerState(self.kv_cache_config)
         self._adapters = self.cache_manager.sequences
         self.managed_num_blocks = num_blocks
         self.num_blocks = num_blocks
-        self.num_blocks_total = self.managed_num_blocks + self.scratch_num_blocks + self.superpage_private_pages
+        self.num_blocks_total = num_blocks_total
         _log.info(
             "AR-Diffusion KV capacity: manager_tokens=%d allocatable_tokens=%d page_tokens=%d "
             "private_bytes=%d scratch_bytes=%d session_capacity=%d",
@@ -601,7 +623,12 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         if self.diffusion_kv_backend.block_cache is not None:
             raise RuntimeError("Diffusion KV block cache is already initialized")
         try:
-            self.diffusion_kv_backend.initialize_block_cache(layout, dtype=dtype, device=device)
+            self.diffusion_kv_backend.initialize_block_cache(
+                layout,
+                kv_cache_config=self.kv_cache_config,
+                dtype=dtype,
+                device=device,
+            )
             self._allocate_storage()
         except Exception as exc:
             if segmented is None:
@@ -685,12 +712,17 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             head_size=spec.head_size,
             dtype=dtype,
         )
-        layer_names = [f"noisy_layer_{i}" for i in range(spec.num_layers)]
+        layer_names = _plane_layer_names("noisy", layout.num_planes, layout.num_layers)
         self.kv_cache_config = build_kv_config(self.spec, layer_names, layout.num_blocks)
         self.cache_manager = DiffusionKVWorkerState(self.kv_cache_config)
         self.num_blocks = layout.num_blocks
         self.noisy = NoisyKVAdapter(self, spec, layer_offset)
-        self.diffusion_kv_backend.initialize_block_cache(layout, dtype=dtype, device=self.device)
+        self.diffusion_kv_backend.initialize_block_cache(
+            layout,
+            kv_cache_config=self.kv_cache_config,
+            dtype=dtype,
+            device=self.device,
+        )
 
     @property
     def blocks(self) -> DiffusionKVBlockCache:

@@ -651,6 +651,9 @@ def test_pool_floor_is_branch_aware():
     assert two.scratch_num_blocks == 2 * two.scratch_blocks_per_kv_branch
     assert one.scratch_blocks_per_kv_branch == 2
     assert one.num_blocks_total == 13 + one.scratch_blocks_per_kv_branch
+    assert one.kv_cache_config.num_blocks == one.managed_num_blocks
+    assert one.kv_cache_config.kv_cache_tensors[0].size == one.blocks.layout.nbytes(torch.float32.itemsize)
+    assert one.kv_cache_config.kv_cache_tensors[0].layers == ["ar_diffusion.plane.0.layer.0"]
 
 
 def test_scratch_capacity_is_derived_from_declared_geometry(monkeypatch):

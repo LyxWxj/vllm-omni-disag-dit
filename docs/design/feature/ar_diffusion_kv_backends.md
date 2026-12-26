@@ -34,6 +34,15 @@ select logical block IDs from Scheduler-supplied page tables.
 `DiffusionKVBlockStorage.slot_views` supplies the flat views for AR and NoisyKV
 writers. Native views use the backend's resolved layout.
 
+AR-Diffusion and NoisyKV describe every plane-layer pair in one shared
+`KVCacheConfig` block group and one `KVCacheTensor`, in plane-major order. The
+Worker backend allocates one contiguous K backing tensor and one separate V
+backing tensor, then creates zero-copy page and flat slot views from the
+configured layer and block strides. All Planes use the same logical block IDs.
+For AR, `KVCacheConfig.num_blocks` is the Scheduler-managed capacity, while the
+`KVCacheTensor` size and `DiffusionKVBlockLayout` include Worker-private scratch
+and superpage pages.
+
 Primary pools use the shared layer-storage representation and are allocated at
 model initialization. Runtime allocation and release transfer ownership of
 pages or slots inside those pools; they do not create and destroy the backing
@@ -48,12 +57,13 @@ per physical Worker pool because PP stages can have different geometry and
 DP replicas can execute different requests. All three paths call
 `reserve_request` for new pages.
 
-The Worker's `DiffusionKVModelRunnerBackend` owns the layer and Plane
-tensors in `diffusion_kv_backend.block_cache`. `ARDiffusionKVCache.blocks`
-borrows those views. `NoisyKVAdapter` uses the same views for local writes,
-sink copies and transport. Scratch pages and private superpage boundaries
-follow the managed pages in the allocation. Staging and cross-attention
-buffers have their own lifetimes.
+The Worker's `DiffusionKVModelRunnerBackend` owns the separate contiguous K
+and V backing tensors in `diffusion_kv_backend.block_cache`. The shared
+`KVCacheConfig` lists each Plane-layer view and carries the physical layout
+strides. `ARDiffusionKVCache.blocks` borrows those views. `NoisyKVAdapter` uses
+the same views for local writes, sink copies and transport. Scratch pages and
+private superpage boundaries follow the managed pages in the allocation.
+Staging and cross-attention buffers have their own lifetimes.
 
 DiffusionKVWorkerState keeps Worker-side session histories, active
 operations and integer block tables. It does not allocate physical KV blocks.

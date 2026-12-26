@@ -58,6 +58,9 @@ def test_capacity_includes_planes_and_native_null_block(planes):
     assert cache.capacity == 2 * (6 + 2)
     size = 2 * planes * 2 * (cache.capacity + 1) * 4 * 2 * 4 * torch.float32.itemsize
     assert cache.reserved_bytes == size
+    assert cache.kv_cache_config.num_blocks == cache.capacity + 1
+    assert len(cache.kv_cache_config.kv_cache_tensors[0].layers) == planes * cache.num_layers
+    assert cache.kv_cache_config.kv_cache_tensors[0].size == cache.blocks.layout.nbytes(torch.float32.itemsize)
     args = dict(spec=cache.noisy.spec, dtype=torch.float32, device=torch.device("cpu"), max_batch_size=2)
     with pytest.raises(RuntimeError, match="budget"):
         ARDiffusionKVCache.for_noisy(**args, available_bytes=size - 1)
