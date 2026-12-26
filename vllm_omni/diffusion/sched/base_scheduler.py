@@ -353,7 +353,7 @@ class BaseScheduler(ABC):
         if self.kv_cache_manager is not None:
             try:
                 self.kv_cache_manager.schedule(scheduler_output)
-            except (ValueError, TypeError) as exc:
+            except (ValueError, TypeError, OverflowError) as exc:
                 # Fail this admission without terminating the engine or touching history.
                 ids = scheduler_output.scheduled_request_ids
                 self._finish_requests(
