@@ -20,7 +20,7 @@ from tests.diffusion.ar_diffusion.test_kv_backend import _paged
 from tests.diffusion.ar_diffusion.test_noisy_kv import _cache
 from tests.diffusion.ar_diffusion.test_segmented_kv import SPEC, append, make_cache, make_state
 from tests.diffusion.models.causvid_wan.test_causvid_wan_layers import _bare_pipeline
-from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVAdmissionError, DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVCommit
@@ -40,7 +40,12 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
 )
 from vllm_omni.diffusion.executor.uniproc_executor import UniProcDiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
-from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
+from vllm_omni.diffusion.sched.interface import (
+    CachedRequestData,
+    DiffusionRequestStatus,
+    DiffusionSchedulerOutput,
+    NewRequestData,
+)
 from vllm_omni.diffusion.sched.request_scheduler import RequestScheduler
 from vllm_omni.diffusion.sched.step_scheduler import StepScheduler
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, WorkerWrapperBase
@@ -748,25 +753,26 @@ def test_dispatch_selects_shared_or_rank_local_metadata():
         output.kv_metadata.for_rank(2)
 
 
-def test_noisy_scheduler_retains_only_confirmed_rings_and_rejects_overcommit():
-    from vllm_omni.diffusion.sched.interface import SchedulerRequestState
-
+@pytest.mark.parametrize("rejected_owner,chunks", [("b", 4), ("a", float("inf"))])
+def test_noisy_scheduler_preserves_confirmed_rings_on_rejection(rejected_owner, chunks):
     runner = object.__new__(ARDiffusionModelRunner)
     runner.kv_cache = _cache(max_batch_size=1)
     runner._noisy_kv_policy = _bare_pipeline(history=2).ar_diffusion_kv_planner()
     scheduler = RequestScheduler()
+    scheduler.initialize(OmniDiffusionConfig(num_gpus=1))
     spec = runner.streaming_kv_config(None)
     scheduler.initialize_streaming_kv([replace(spec, config=replace(spec.config, num_blocks=4))])
     allocation = scheduler.kv_cache_manager
     initial = ()
-    for rid, owner in (("one", "a"), ("two", "b"), ("three", "a")):
-        req = _new_output(rid, session_id=owner, num_chunks=4).scheduled_new_reqs[0].req
-        scheduler._request_states[rid] = SchedulerRequestState(request_id=rid, req=req, sampling_params_key=None)
-        scheduler._waiting.append(rid)
+    for rid, owner, count in (("one", "a", 4), ("two", rejected_owner, chunks), ("three", "a", 4)):
+        req = _new_output(rid, session_id=owner, num_chunks=count).scheduled_new_reqs[0].req
+        scheduler.add_request(req)
         out = scheduler.schedule()
-        if owner == "b":
+        if rid == "two":
             assert out.is_empty
             assert rid in out.finished_req_ids
+            assert scheduler.get_request_state(rid).status == DiffusionRequestStatus.FINISHED_ERROR
+            assert not allocation._pending
             assert allocation._histories[0]["a"] == initial
             continue
         item = out.kv_metadata.for_rank(0)[rid]
