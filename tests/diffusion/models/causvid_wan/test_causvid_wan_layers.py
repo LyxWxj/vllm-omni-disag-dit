@@ -668,7 +668,7 @@ def test_typed_tick_uses_the_same_binding_for_reservation_and_execution(reset, c
     policy = pipeline.ar_diffusion_kv_planner()
     binding = policy.binding(req)
     assert (binding.owner, binding.persist, binding.reset, binding.close) == ("s", not close, reset, close)
-    reserved = policy.schedule(req, binding)
+    reserved = policy.cell_schedule(req, binding)
     plan, _, _ = pipeline._plan_for(req)
     assert plan.schedule == reserved
     assert plan.schedule.chunk_base == 5

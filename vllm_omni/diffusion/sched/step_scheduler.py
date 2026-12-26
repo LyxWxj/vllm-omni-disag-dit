@@ -141,8 +141,6 @@ class StepScheduler(BaseScheduler):
         return True
 
     def update_from_output(self, sched_output: DiffusionSchedulerOutput, output: BaseRunnerOutput) -> set[str]:
-        if self.kv_cache_manager is not None:
-            self.kv_cache_manager.update(sched_output, output)
         scheduled_request_ids = sched_output.scheduled_request_ids
         if not scheduled_request_ids and not sched_output.finished_req_ids:
             return set()
@@ -203,7 +201,7 @@ class StepScheduler(BaseScheduler):
                             inf if wait.timeout_seconds is None else time.monotonic() + wait.timeout_seconds
                         )
 
-        return self._finalize_update_from_output(sched_output, terminal_statuses, terminal_errors)
+        return self._finalize_update_from_output(sched_output, output, terminal_statuses, terminal_errors)
 
     def _pop_extra_request_state(self, request_id: str) -> None:
         self._request_progress.pop(request_id, None)

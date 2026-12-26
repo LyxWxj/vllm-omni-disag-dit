@@ -53,11 +53,17 @@ Backend-specific staging growth and model-private conditioning remain explicit.
 
 Each Scheduler owns one `DiffusionKVCacheManager`. MoT reserves complete
 CFG sequences at admission. AR-Diffusion and NoisyKV reserve ordered block
-IDs for one execution. Both paths use `NativeSequenceKVPolicy` for native
-block operations.
+IDs for one execution. `DiffusionKVPolicy` defines the shared native
+sequence and block operations. The manager calls the selected policy's
+`schedule()`, `update()` and `release_history()` methods. `MoTKVPolicy`
+uses pre-admitted rows. `StreamingKVPolicy` validates commits for both
+`ARKVSchedule` and `NoisyKVSchedule`. Their `requirements()` methods compute
+demand for windows and segments or for cell rings, respectively.
 
 Each Scheduler uses one native `KVCacheManager` and one block ID space.
-The smallest managed Worker capacity bounds that space. PP stages can own
+The smallest managed Worker capacity bounds that space. The smallest
+AR session limit determines when all participating ranks evict a session.
+PP stages can own
 different layer counts and use the same IDs in their local tensors. Ranks
 with matching requests and history share a grant and a history snapshot.
 

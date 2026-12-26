@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import count, islice
@@ -24,7 +24,8 @@ from vllm_omni.diffusion.diffusion_kv.metadata import (
 from vllm_omni.diffusion.diffusion_kv.policy import (
     DiffusionKVAdmissionError,
     DiffusionKVHistory,
-    NativeSequenceKVPolicy,
+    DiffusionKVPolicy,
+    MoTKVPolicy,
 )
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVRequest
 from vllm_omni.diffusion.diffusion_kv.streaming import DiffusionKVRequirement, StreamingKVConfig, StreamingKVGrant
@@ -181,7 +182,7 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
         self,
         kv_cache_config: KVCacheConfig,
         *,
-        allocation_policy: NativeSequenceKVPolicy | None = None,
+        policy: DiffusionKVPolicy | None = None,
         max_model_len: int | None = None,
         scheduler_block_size: int | None = None,
         hash_block_size: int | None = None,
@@ -209,7 +210,7 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
             raise ValueError(f"max_in_flight_tokens must be positive when provided, got {max_in_flight_tokens}")
         self._hash_function = get_hash_fn_by_name(prefix_caching_hash_algo)
         super().__init__()
-        self._allocation_policy = allocation_policy or NativeSequenceKVPolicy()
+        self.policy = policy or MoTKVPolicy()
         self.native_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
             max_model_len=max_model_len,
@@ -234,13 +235,19 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
         size = specs[0].block_size
         if any(spec.block_size != size or spec.max_batch_size <= 0 for spec in specs):
             raise ValueError("Streaming KV requires a common block size and positive batch sizes")
-        manager = cls(config, max_model_len=config.num_blocks * size, scheduler_block_size=size, hash_block_size=size)
         capacities = [s.policy.session_capacity for s in specs if s.policy.session_capacity is not None]
         if capacities:
             capacity = min(capacities)
             if len(capacities) != len(specs) or capacity <= 0:
                 raise ValueError("Inconsistent streaming KV session limits")
             specs = [replace(s, policy=replace(s.policy, session_capacity=capacity)) for s in specs]
+        manager = cls(
+            config,
+            policy=specs[0].policy,
+            max_model_len=config.num_blocks * size,
+            scheduler_block_size=size,
+            hash_block_size=size,
+        )
         manager._streaming_specs = tuple(specs)
         # Commits replace a history snapshot. Matching ranks share one table.
         manager._histories = [OrderedDict()] * len(specs)
@@ -248,15 +255,11 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
 
     @property
     def is_streaming(self) -> bool:
-        return bool(self._streaming_specs)
+        return self.policy.is_streaming
 
     def schedule(self, output: DiffusionSchedulerOutput) -> None:
-        if self.is_streaming and output.scheduled_request_ids:
-            targets = [
-                spec.requirements(output, history)
-                for spec, history in zip(self._streaming_specs, self._histories, strict=True)
-            ]
-            output.kv_metadata_by_rank = self._reserve(targets)
+        if output.scheduled_request_ids:
+            self.policy.schedule(self, output)
 
     def reserve_undo(self, owner: str) -> tuple[dict[str, DiffusionKVMetadata], ...]:
         return self._reserve(
@@ -316,7 +319,7 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
                 count = target.num_blocks - len(reuse)
                 fresh = tuple(islice(available, count))
                 if len(fresh) < count:
-                    blocks = self._allocation_policy.reserve_blocks(self.native_manager, count - len(fresh))
+                    blocks = self.policy.reserve_blocks(self.native_manager, count - len(fresh))
                     self._held.update((block.block_id, block) for block in blocks)
                     fresh += tuple(block.block_id for block in blocks)
                 pages = fresh + reuse
@@ -331,7 +334,7 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
             histories = {id(history): history for history in self._histories}
             live = {page for history in histories.values() for pages in history.values() for page in pages}
             released = [self._held.pop(page) for page in self._held.keys() - live]
-            self._allocation_policy.release_blocks(self.native_manager, released)
+            self.policy.release_blocks(self.native_manager, released)
         self._pending.clear()
         self._cancelled.clear()
 
@@ -360,29 +363,10 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
         self._histories = histories
         self._retire()
 
-    def update(self, output: DiffusionSchedulerOutput, results: BaseRunnerOutput) -> None:
-        if not output.kv_metadata_by_rank:
-            return
-        if len(self._pending) != len(output.kv_metadata_by_rank):
-            raise RuntimeError("Mismatched streaming KV dispatch")
-        updates: list[list[DiffusionKVCommit]] = []
-        for rank, (grants, tables) in enumerate(zip(self._pending, output.kv_metadata_by_rank, strict=True)):
-            if tables.keys() != grants.keys():
-                raise RuntimeError("Mismatched streaming KV dispatch")
-            updates.append([])
-            for rid, metadata in tables.items():
-                entry = results.get_request_output(rid)
-                commits = getattr(results, "kv_commits", ()) or (entry.kv_commits if entry is not None else ())
-                if not commits and entry is not None and entry.result is not None:
-                    commits = entry.result.kv_commits
-                if len(commits) != len(self._pending) or rid not in commits[rank]:
-                    raise RuntimeError(f"Missing streaming KV commit for {rid!r}")
-                commit = commits[rank][rid]
-                if metadata.request_id != rid or metadata.allocation_generation != commit.allocation_generation:
-                    raise RuntimeError("Invalid streaming KV commit")
-                grants[rid].validate(commit)
-                updates[rank].append(commit)
-        self._commit(updates)
+    def update(
+        self, output: DiffusionSchedulerOutput, results: BaseRunnerOutput, completed: Iterable[str] = ()
+    ) -> None:
+        self.policy.update(self, output, results, completed)
 
     def cancel(self, rid: str) -> None:
         if not self.is_streaming:
@@ -422,12 +406,7 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
                 reply.pop("kv_commit", None)
 
     def release_history(self, owner: str) -> None:
-        self.free_request(owner)
-        for history in self._histories:
-            history.pop(owner, None)
-        # A confirmed close/reset can also retire an unconfirmed undo RPC.
-        if not self._pending or any(owner in grants and grants[owner].target.undo for grants in self._pending):
-            self._retire()
+        self.policy.release_history(self, owner)
 
     def _prepare_block_hashes(self, requests: Sequence[DiffusionKVRequest]) -> None:
         if not self.enable_prefix_caching:
@@ -569,12 +548,12 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
             # execution boundary. Pin every distinct hit until each native
             # allocation has taken its own reference; otherwise an earlier
             # branch's miss allocation could evict a later branch's hit.
-            self._allocation_policy.retain_blocks(native, pinned_blocks)
+            self.policy.retain_blocks(native, pinned_blocks)
         try:
             for request, hit, blocks in zip(requests, hit_results, computed_blocks, strict=True):
                 self.register_sequence(request)
                 request.shared_prefix_boundary = hit[2]
-                if not self._allocation_policy.allocate(native, request, blocks, cached_prefix_len):
+                if not self.policy.allocate(native, request, blocks, cached_prefix_len):
                     return None
                 request.num_computed_tokens = cached_prefix_len
                 sequence_metadata.append(
@@ -583,7 +562,7 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
                         prefix_len=request.prefix_len,
                         target_len=request.target_len,
                         seq_len=request.seq_len,
-                        block_ids=self._allocation_policy.block_ids(native, request),
+                        block_ids=self.policy.block_ids(native, request),
                         cached_prefix_len=cached_prefix_len,
                     )
                 )
@@ -600,7 +579,7 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
                     if self.sequences.get(request.request_id) is request:
                         self.release(request)
             if pinned_blocks:
-                self._allocation_policy.release_blocks(native, reversed(pinned_blocks))
+                self.policy.release_blocks(native, reversed(pinned_blocks))
 
     def publish_request(self, public_request_id: str) -> None:
         """Publish successfully materialized, block-aligned stable prefixes."""
@@ -627,7 +606,7 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
 
     def release(self, owner: DiffusionKVRequest) -> None:
         self.require_current_sequence(owner)
-        self._allocation_policy.release(self.native_manager, owner)
+        self.policy.release(self.native_manager, owner)
         del self.sequences[owner.request_id]
 
     def free_request(self, public_request_id: str) -> None:

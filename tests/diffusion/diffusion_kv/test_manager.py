@@ -73,7 +73,7 @@ def _manager(
 def test_manager_dispatches_allocation_to_policy_members(mocker):
     manager = _manager(8)
     sequence = _request("sequence", 0)
-    policy = manager._allocation_policy
+    policy = manager.policy
     allocate = mocker.spy(policy, "allocate")
     block_ids = mocker.spy(policy, "block_ids")
     release = mocker.spy(policy, "release")
@@ -414,7 +414,7 @@ def test_reallocated_request_gets_a_new_allocation_generation() -> None:
 def test_cfg_allocation_exception_rolls_back(monkeypatch, operation) -> None:
     manager = _manager(8)
     free_before = manager.native_manager.block_pool.get_num_free_blocks()
-    original = getattr(manager._allocation_policy, operation)
+    original = getattr(manager.policy, operation)
     num_calls = 0
 
     def fail_second_allocation(*args, **kwargs):
@@ -424,7 +424,7 @@ def test_cfg_allocation_exception_rolls_back(monkeypatch, operation) -> None:
             raise RuntimeError("injected allocation failure")
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(manager._allocation_policy, operation, fail_second_allocation)
+    monkeypatch.setattr(manager.policy, operation, fail_second_allocation)
 
     with pytest.raises(RuntimeError, match="injected allocation failure"):
         manager.reserve_request(
