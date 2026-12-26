@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from vllm_omni.diffusion.diffusion_kv.metadata import (
     DiffusionKVCommit,
@@ -32,7 +33,11 @@ class DiffusionKVRequirement:
     undo: bool = False
 
 
-class StreamingKVPolicy(Protocol):
+@dataclass(frozen=True, kw_only=True)
+class StreamingKVPolicy(ABC):
+    session_capacity: int | None = None
+
+    @abstractmethod
     def requirements(
         self, output: DiffusionSchedulerOutput, history: OrderedDict[str, tuple[int, ...]]
     ) -> list[DiffusionKVRequirement]: ...

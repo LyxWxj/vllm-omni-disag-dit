@@ -202,6 +202,9 @@ effective_budget = max(configured_budget, required(1))
 If `required(1)` exceeds actual available device memory, initialization fails.
 Otherwise the runner always admits one viable session and uses the configured
 fraction to select additional resident sessions up to the model-declared cap.
+The scheduler uses the smallest reported session limit for the shared block
+pool. Each worker honors the scheduled eviction even when its local budget
+could retain another session.
 All model-owned reservations are deducted before the paged self-attention pool
 is allocated.
 

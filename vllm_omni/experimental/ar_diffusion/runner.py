@@ -192,9 +192,9 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         window = ARKVSchedule(
             pages(0),
             pages(spec.prefill_frames),
-            cache.session_capacity,
             spec.multi_block_rollout or spec.segmented is not None,
             self.od_config.step_execution,
+            session_capacity=cache.session_capacity,
         )
         undo_blocks = 0
         if spec.segmented is not None:
