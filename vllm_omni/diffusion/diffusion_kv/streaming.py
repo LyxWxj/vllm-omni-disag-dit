@@ -86,7 +86,6 @@ class StreamingKVPolicy(DiffusionKVPolicy):
     def release_history(self, manager: DiffusionKVCacheManager, owner: str) -> None:
         for history in manager._histories:
             history.pop(owner, None)
-        # A confirmed close/reset can also retire an unconfirmed undo RPC.
         if not manager._pending or any(owner in grants and grants[owner].target.undo for grants in manager._pending):
             manager._retire()
 

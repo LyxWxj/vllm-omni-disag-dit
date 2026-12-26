@@ -38,7 +38,9 @@ AR-Diffusion and NoisyKV describe every plane-layer pair in one shared
 `KVCacheConfig` block group and one `KVCacheTensor`, in plane-major order. The
 Worker backend allocates one contiguous K backing tensor and one separate V
 backing tensor, then creates zero-copy page and flat slot views from the
-configured layer and block strides. All Planes use the same logical block IDs.
+configured layer and block strides. The paged write mutates both buffers.
+Separate allocations avoid aliasing that can cause Inductor to clone an
+entire pool on each denoising step. All planes use the same logical block IDs.
 For AR, `KVCacheConfig.num_blocks` is the Scheduler-managed capacity, while the
 `KVCacheTensor` size and `DiffusionKVBlockLayout` include Worker-private scratch
 and superpage pages.
@@ -63,8 +65,7 @@ demand for windows and segments or for cell rings, respectively.
 Each Scheduler uses one native `KVCacheManager` and one block ID space.
 The smallest managed Worker capacity bounds that space. The smallest
 AR session limit determines when all participating ranks evict a session.
-PP stages can own
-different layer counts and use the same IDs in their local tensors. Ranks
+PP stages can own different layer counts and use the same IDs in their local tensors. Ranks
 with matching requests and history share a grant and a history snapshot.
 
 Independent Engine replicas own independent Schedulers. HSDP and distributed
@@ -118,11 +119,15 @@ An undo can restore evicted segments from an archive. The Scheduler reserves
 the declared pending segment capacity on each rank before dispatch. Workers
 stage restored rows in those pages and report a `DiffusionKVCommit` with the
 rewind frame. The Scheduler checks every commit and the common frame boundary
-before replacing history in place, preserving session LRU order.
+before replacing history in place, preserving session LRU order. If an undo
+reply is lost, the reservation stays pending until the Workers confirm a
+close or reset of that owner.
 
-A normal AR call reserves the current span per local CFG branch, including
-prefill on admission. A multi-block rollout receives fresh IDs followed by
-the retained IDs in attention order. The Worker aligns each branch once,
+A normal AR call reserves the current span per local CFG branch.
+`prefill_frames` adds frames committed alongside the first model block on
+admission. With `multi_block_rollout`, one dispatch can advance through
+the window several times. The grant contains fresh IDs followed by the
+retained IDs in attention order. The Worker aligns each active branch once,
 then indexes by logical position. The sink stays fixed while writes wrap
 through the remaining pages. Reset and LRU replacement can reuse the retiring
 session's IDs after the Worker releases its history.

@@ -87,7 +87,6 @@ class CausVidKVPlanner:
         sp = req.sampling_params
         extra = (sp.extra_args or {}) if sp is not None else {}
         chunks = int(extra.get("num_chunks", extra.get("chunks", 2)))
-        # User-provided steps only (do not treat model defaults as explicit).
         explicit_denoise = extra.get("num_inference_steps")
         if explicit_denoise is None:
             explicit_denoise = extra.get("num_denoise_steps")
@@ -106,18 +105,12 @@ class CausVidKVPlanner:
             raise ValueError(
                 f"CausVidWan cell_schedule must be 'self_forcing', 'latest_kv' or 'same_step', got {schedule_name!r}"
             ) from exc
-        # Only Latest-KV can infer the denoise count from its extra clean replica.
-        # CellSchedule validates the ordering against the resolved topology.
         if ordering is Ordering.LATEST_KV and step_replicas not in (1, denoise + 1):
             if explicit_denoise is not None:
                 raise ValueError(f"step_replicas must be 1 or D+1 ({denoise + 1}), got {step_replicas}")
             denoise = step_replicas - 1
         async_chunk_decode = self.streaming or bool(extra.get("async_chunk_decode", False))
         if step_replicas == 1 and self.layer_groups > 1 and async_chunk_decode:
-            # Intentional hard fail (no sync-decode fallback): streaming always
-            # drives async_chunk_decode, finish rank is G-1, and only pp_rank 0
-            # owns the VAE. Layer PP has no remote source_rank path. S=1 with
-            # G=1 (single rank) stays the valid local streaming decode.
             raise ValueError(
                 "streaming_output / async_chunk_decode require a vertical topology "
                 "or a single-rank layer PP; S=1 with layer_groups>1 has no VAE on "

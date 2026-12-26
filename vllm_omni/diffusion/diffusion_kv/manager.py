@@ -229,8 +229,6 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
 
     @classmethod
     def for_streaming(cls, specs: Sequence[StreamingKVConfig]) -> DiffusionKVCacheManager:
-        # PP stages may own different layers. Every ID must fit the smallest
-        # Worker allocation, regardless of the size of its layer tensors.
         config = min((spec.config for spec in specs), key=lambda config: config.num_blocks)
         size = specs[0].block_size
         if any(spec.block_size != size or spec.max_batch_size <= 0 for spec in specs):
@@ -249,7 +247,6 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
             hash_block_size=size,
         )
         manager._streaming_specs = tuple(specs)
-        # Commits replace a history snapshot. Matching ranks share one table.
         manager._histories = [OrderedDict()] * len(specs)
         return manager
 
@@ -302,8 +299,6 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
         generation: int,
         max_batch_size: int,
     ) -> dict[str, StreamingKVGrant]:
-        # A rank with a different request or undo result can reuse IDs held
-        # only on peers. Each ID has one native reference across all ranks.
         available: Iterator[int] = iter(())
         if self._pending or any(other is not history for other in self._histories):
             resident = {page for pages in history.values() for page in pages}
@@ -474,7 +469,6 @@ class DiffusionKVCacheManager(_SequenceRegistry[DiffusionKVRequest]):
                 num_tokens_main_model=request.num_tokens,
                 apply_admission_cap=True,
             )
-            # Native admission also charges hits that must leave the free queue.
             evictable_hits = sum(block.ref_cnt == 0 and not block.is_null for group in hit.blocks for block in group)
             suffix_blocks += max(native_required - evictable_hits, 0)
         return suffix_blocks

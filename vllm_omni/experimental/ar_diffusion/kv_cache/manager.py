@@ -189,8 +189,6 @@ def build_kv_config(
         raise ValueError(f"Invalid KV block capacities: managed={num_blocks}, physical={physical_num_blocks}")
     layer_config = ChunkWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
     group = KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer_config))
-    # Scheduler capacity stays at num_blocks. The tensor layout includes AR
-    # scratch and private superpage pages through physical_num_blocks.
     tensors = [build_kv_cache_tensor(spec, physical_num_blocks, layer_names)]
     return KVCacheConfig(
         num_blocks=num_blocks,

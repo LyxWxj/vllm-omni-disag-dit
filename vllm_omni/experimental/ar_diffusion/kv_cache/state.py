@@ -108,8 +108,6 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         width, remainder = divmod(len(pages), branches)
         if remainder:
             raise ValueError("Scheduler KV table does not cover whole branches")
-        # Rollouts receive fresh pages followed by the ordered retained table.
-        # A single-span call can write only the newly granted pages.
         if retained and pages[-len(retained) :] != retained:
             raise ValueError("Scheduler KV rollout must include the ordered retained table")
         rows: list[list[int]] = [[] for _ in range(branches)]
@@ -169,7 +167,6 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             pending = self._paged_pending.get(task.kv_branch)
             if pending is not None and pending.commit_current and pending._allocated_video and not pending._committed:
                 raise RuntimeError("AR-Diffusion paged context replaced before its managed current chunk was committed")
-        # Snapshot history before reserving any new tail pages.
         views = [self._prepare_paged_context(task.kv_branch, task.seq_len, task.commit_current) for task in tasks]
         for task, layers in zip(tasks, views, strict=True):
             if not task.commit_current or task.defer_allocation:
@@ -198,8 +195,6 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         seq_len: int,
         commit_current: bool,
     ) -> list[ARDiffusionPagedLayerContext]:
-        # CFG prepares both branches before rank dispatch. Bind Scheduler-
-        # reserved pages only when this rank actually runs the branch.
         return self.prepare((PagedKVTask(kv_branch, seq_len, commit_current, defer_allocation=True),))[0]
 
     def _prepare_paged_context(

@@ -217,7 +217,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 admitted = True
             else:
                 table = self.retained_kv(owner)
-                # A rejected admission must not retire its proposed LRU victim.
                 admitted = not self._kv_rejected and item.retiring_owner not in self._sessions
             commits[rid] = DiffusionKVCommit(
                 rid, item.allocation_generation, owner, table, admitted, cache.noisy is None and owner in self._sessions
@@ -240,7 +239,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 try:
                     expected = request_session(requests[0])[0]
                 except ARDiffusionRequestRejectedError:
-                    # The pipeline returns the typed rejection before admission.
                     pass
             if item.owner_id != expected:
                 raise ValueError("AR KV owner mismatch")

@@ -80,9 +80,6 @@ def resident_block_ids(block_ids: Sequence[int], null_block_id: int) -> list[int
     return [int(b) for b in block_ids if int(b) != null_block_id]
 
 
-# ── Pool writes ────────────────────────────────────────────────────────────
-
-
 def pool_write_chunk(
     k_pool: torch.Tensor,
     v_pool: torch.Tensor,

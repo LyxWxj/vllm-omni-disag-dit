@@ -534,7 +534,6 @@ class DiffusionEngine:
             self.execute_fn = self.executor.execute_step
         else:
             self.execute_fn = self.executor.execute_batch
-        # Deployments can select the AR runner directly or via an engine default.
         runner_path = (
             getattr(self.od_config, "diffusion_model_runner_cls", None) or self.default_diffusion_model_runner_cls
         )

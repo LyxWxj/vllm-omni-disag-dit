@@ -106,8 +106,6 @@ class NoisyLayerContext:
 
 
 def _wait_handles(handles: list[Any]) -> None:
-    # A coalesced batch may share one work list across multiple receives.
-    # Retire successful waits once, keeping unfinished work for cleanup retry.
     while handles:
         handles[-1].wait()
         handles.pop()
@@ -160,7 +158,6 @@ class NoisyKVTransport:
                 ops.append(dist.P2POp(op, tensor, _global_rank(pp_group, peer), _pg_for_tensor(pp_group, tensor)))
 
         works = list(dist.batch_isend_irecv(ops)) if ops else []
-        # Gloo returns one work per op. NCCL can coalesce the entire batch.
         coalesced = len(works) != len(ops)
         for key, index, nbytes in receives:
             self._pending_recv[key] = (works if coalesced else works[index : index + 2], nbytes)

@@ -312,13 +312,10 @@ class DiffusionSchedulerOutput:
     # A single host-selected boundary decision is delivered to every Worker.
     step_resumes: dict[str, Literal["interaction", "timeout"]] = field(default_factory=dict)
     interaction_boundaries: dict[str, InteractionBoundaryContext] = field(default_factory=dict)
-    # Streaming tables are rank-local and can change on a cached step.
     kv_metadata_by_rank: tuple[dict[str, DiffusionKVMetadata], ...] = ()
 
     @property
     def kv_metadata(self) -> DiffusionKVBatchMetadata:
-        # Derive shared rows from the current envelopes. Prefetch and DP may
-        # filter those envelopes after schedule() and before dispatch.
         return DiffusionKVBatchMetadata(
             shared={
                 r.request_id: r.diffusion_kv_metadata

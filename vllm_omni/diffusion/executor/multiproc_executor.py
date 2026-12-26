@@ -798,7 +798,6 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             "exec_all_ranks": execute_all_ranks,
             "collect_rank_status": collect_rank_status,
         }
-        # Undo returns a different retained page table from each Worker.
         if collect_rank_status and method == "undo_last_ar_diffusion_segment":
             rpc_request["collect_rank_results"] = True
 
