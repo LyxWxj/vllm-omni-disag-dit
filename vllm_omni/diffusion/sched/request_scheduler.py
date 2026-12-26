@@ -155,7 +155,7 @@ class RequestScheduler(BaseScheduler):
         current_state = self._request_states.get(self._running[0])
         if current_state is None or state.requires_single_request or current_state.requires_single_request:
             return False
-        manager = self._diffusion_kv_manager
+        manager = self.kv_cache_manager
         if manager is None or not manager.has_request(state.request_id):
             return True
         # The request-level runner uses one first-step query boundary per wave.
@@ -229,6 +229,8 @@ class RequestScheduler(BaseScheduler):
         return key
 
     def update_from_output(self, sched_output: DiffusionSchedulerOutput, output: BaseRunnerOutput) -> set[str]:
+        if self.kv_cache_manager is not None:
+            self.kv_cache_manager.update(sched_output, output)
         scheduled_request_ids = sched_output.scheduled_request_ids
         if not scheduled_request_ids and not sched_output.finished_req_ids:
             return set()
